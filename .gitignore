@@ -18,3 +18,4 @@ tools/memdump
 third_party/qairt/
 *.ppm
 train/
+app/.kotlin/
