@@ -1,0 +1,104 @@
+// KamiFG configuration shared between the zygisk module, its root companion and
+// (as a text format) the settings app.
+//
+// Files (owned by root, written by the app through su):
+//   /data/adb/kamifg/global.conf          defaults for every app
+//   /data/adb/kamifg/apps/<package>.conf  per-app overrides (presence + enabled=1 => target)
+// Format: one "key=value" per line, '#' starts a comment.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define KAMIFG_DATA_DIR "/data/adb/kamifg"
+#define KAMIFG_LIB_DIR "/data/local/tmp/kamifg/lib"
+#define KAMIFG_MODEL_DIR "/data/local/tmp/kamifg/models"
+#define KAMIFG_MAGIC 0x4B464731u  // "KFG1"
+
+enum FgEngine : int32_t {
+    FG_ENGINE_GPU = 0,     // GPU motion estimation + GPU synthesis
+    FG_ENGINE_NPU = 1,     // NPU optical flow (GPU only synthesises)
+    FG_ENGINE_HYBRID = 2,  // NPU + GPU flow, per-pixel best candidate (default)
+};
+
+enum FgMode : int32_t {
+    FG_MODE_TARGET = 0,      // any source fps -> fixed target fps
+    FG_MODE_MULTIPLIER = 1,  // source fps x N
+    FG_MODE_AUTO = 2,        // target = current display refresh
+};
+
+enum FgQuality : int32_t {
+    FG_Q_PERFORMANCE = 0,
+    FG_Q_BALANCED = 1,
+    FG_Q_QUALITY = 2,
+    FG_Q_ULTRA = 3,
+};
+
+enum FgNpuPerf : int32_t {
+    FG_NPU_EFFICIENT = 0,  // DCVS on, nominal corner
+    FG_NPU_BALANCED = 1,   // DCVS on, turbo floor
+    FG_NPU_BURST = 2,      // DCVS off, max corner
+};
+
+struct FgConfig {
+    uint32_t magic;
+    int32_t targeted;          // 1 if frame generation should run in this app
+    int32_t engine;            // FgEngine
+    int32_t mode;              // FgMode
+    int32_t target_fps;        // FG_MODE_TARGET
+    int32_t multiplier;        // FG_MODE_MULTIPLIER (2..8)
+    int32_t max_gen;           // cap of generated frames per real frame (1..7)
+    int32_t quality;           // FgQuality
+    int32_t hud_protect;       // keep static pixels (HUD/UI) crisp
+    int32_t scene_cut;         // detect cuts and do not blend across them
+    int32_t passthrough_above; // stop generating when source fps >= target
+    int32_t min_source_fps;    // below this, do not generate (stutter guard), 0 = off
+    int32_t frame_rate_vote;   // ANativeWindow_setFrameRate(target)
+    int32_t display_timing;    // use VK_GOOGLE_display_timing when present
+    int32_t latency_margin_us; // extra pacing margin
+    int32_t npu_perf;          // FgNpuPerf
+    int32_t npu_model;         // 0 = auto by quality, 1 = 576x256, 2 = 1152x512, 3 = 1728x768
+    int32_t force_fifo;        // force FIFO present mode for even pacing
+    int32_t extra_images;      // extra swapchain images (2..4)
+    int32_t high_priority;     // ask for a high-priority private queue
+    int32_t stats;             // write live stats for the overlay
+    int32_t debug_log;         // verbose logcat
+    int32_t gl;                // also hook OpenGL ES (eglSwapBuffers)
+    int32_t hdr;               // SDR -> HDR (HLG) output while generating
+    int32_t reserved[7];
+    char package[128];
+    char data_dir[256];
+};
+
+static inline void fg_config_defaults(FgConfig *c) {
+    *c = FgConfig{};
+    c->magic = KAMIFG_MAGIC;
+    c->targeted = 0;
+    c->engine = FG_ENGINE_HYBRID;
+    c->mode = FG_MODE_TARGET;
+    c->target_fps = 120;
+    c->multiplier = 2;
+    c->max_gen = 5;
+    c->quality = FG_Q_QUALITY;
+    c->hud_protect = 1;
+    c->scene_cut = 1;
+    c->passthrough_above = 1;
+    c->min_source_fps = 12;
+    c->frame_rate_vote = 1;
+    c->display_timing = 1;
+    c->latency_margin_us = 1500;
+    c->npu_perf = FG_NPU_BALANCED;
+    c->npu_model = 0;
+    c->force_fifo = 1;
+    c->extra_images = 3;
+    c->high_priority = 1;
+    c->stats = 1;
+    c->debug_log = 0;
+    c->gl = 1;
+    c->hdr = 0;
+}
+
+// Parses "key=value" text into c (unknown keys ignored). Implemented in config.cpp.
+void fg_config_parse(FgConfig *c, const char *text, size_t len);
+// Reads global.conf then apps/<pkg>.conf (companion side, root).
+bool fg_config_load_for(FgConfig *c, const char *pkg);

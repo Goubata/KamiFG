@@ -1,0 +1,29 @@
+KamiFG — Proprietary Source-Available License
+
+Copyright (c) 2026 Rakkashin. All rights reserved.
+
+The source code in this repository is published for viewing and reference only.
+It is NOT open source.
+
+Without the prior written permission of the copyright holder (Rakkashin), you may NOT:
+  - use, run, install or deploy this software or any part of it;
+  - copy, modify, translate, port or create derivative works of it;
+  - distribute, publish, sublicense, sell or make it available to others, in source
+    or binary form, including the trained model weights and the build outputs;
+  - use any part of it (code, shaders, algorithms as implemented here, model weights,
+    or data) in another product, service or research.
+
+Official release builds downloaded from this repository's Releases page may be
+installed and used on your own device for personal, non-commercial purposes only.
+This does not grant any of the rights listed above.
+
+To request permission, contact Rakkashin through GitHub (open an issue in this
+repository or message the account that publishes it). Permission is only valid when
+given explicitly and in writing.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+Third-party components fetched or bundled at build time (Qualcomm AI Runtime) remain
+under their own licenses (see THIRD_PARTY.md).

@@ -1,0 +1,61 @@
+#version 450
+// NPU input packing for KFlowNet: two history frames -> fp16 NHWC tensor [H][W][6]
+// (A.rgb, B.rgb in [0,1], sRGB-encoded). One pixel = 6 halves = 3 uints.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D A;
+layout(binding = 1) uniform sampler2D B;
+layout(binding = 2, std430) writeonly buffer T { uint d[]; } t;
+layout(binding = 3) uniform sampler2D gpuFlow;                       // centred half displacement (full px)
+layout(binding = 4, std430) writeonly buffer Pr { uint d[]; } pr;    // [h/2][w/2][4] fp16
+layout(push_constant) uniform P {
+    ivec2 tsize;     // tensor W, H
+    int transpose;   // portrait swapchain: tensor x <- image y
+    int srgb_view;
+    vec2 inv_src;    // 1 / image size
+    vec2 to_prior;   // full px (tensor axes) -> NPU output px
+} pc;
+
+vec3 fetch(sampler2D s, vec2 txy) {
+    vec2 ixy = pc.transpose != 0 ? txy.yx : txy;
+    vec2 isz = 1.0 / pc.inv_src;
+    vec2 tsz = pc.transpose != 0 ? vec2(pc.tsize.yx) : vec2(pc.tsize);
+    vec2 scale = isz / tsz;
+    vec2 base = (ixy + 0.5) * scale;
+    vec2 o = scale * 0.25;  // 2x2 bilinear supersample (box-filters a ~4x downscale)
+    vec3 c = texture(s, (base + vec2(-o.x, -o.y)) * pc.inv_src).rgb +
+             texture(s, (base + vec2(o.x, -o.y)) * pc.inv_src).rgb +
+             texture(s, (base + vec2(-o.x, o.y)) * pc.inv_src).rgb +
+             texture(s, (base + vec2(o.x, o.y)) * pc.inv_src).rgb;
+    c *= 0.25;
+    if (pc.srgb_view != 0) {
+        c = max(c, vec3(0.0));
+        c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= pc.tsize.x || g.y >= pc.tsize.y) return;
+    vec3 a = fetch(A, vec2(g)), b = fetch(B, vec2(g));
+    uint base = uint(g.y * pc.tsize.x + g.x) * 3u;
+    t.d[base + 0u] = packHalf2x16(a.rg);
+    t.d[base + 1u] = packHalf2x16(vec2(a.b, b.r));
+    t.d[base + 2u] = packHalf2x16(b.gb);
+
+    // GPU block flow as the NPU's prior, at the output (half) resolution
+    if ((g.x & 1) == 0 && (g.y & 1) == 0) {
+        ivec2 o = g / 2;
+        ivec2 osz = pc.tsize / 2;
+        vec2 txy = vec2(g) + 1.0;                    // centre of the 2x2 tensor block
+        vec2 ixy = pc.transpose != 0 ? txy.yx : txy;
+        vec2 tsz = pc.transpose != 0 ? vec2(pc.tsize.yx) : vec2(pc.tsize);
+        vec2 uv = ixy / tsz;
+        vec2 c = texture(gpuFlow, uv).xy;            // image axes, full px
+        if (pc.transpose != 0) c = c.yx;
+        c *= pc.to_prior;
+        uint pb = uint(o.y * osz.x + o.x) * 2u;
+        pr.d[pb + 0u] = packHalf2x16(-c);
+        pr.d[pb + 1u] = packHalf2x16(c);
+    }
+}

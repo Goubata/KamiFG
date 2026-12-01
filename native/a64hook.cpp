@@ -1,0 +1,320 @@
+#include "a64hook.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <mutex>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "log.h"
+
+namespace {
+
+constexpr uint32_t kBtiC = 0xd503245f;
+constexpr uint32_t kBtiJ = 0xd503249f;
+constexpr uint32_t kBtiJC = 0xd50324df;
+
+std::mutex g_mu;
+
+// ---------------------------------------------------------------- code arena
+struct Arena {
+    uint8_t *base = nullptr;
+    size_t size = 0, used = 0;
+};
+Arena g_far;  // trampolines (anywhere)
+
+void *alloc_far(size_t n) {
+    n = (n + 15) & ~size_t(15);
+    if (!g_far.base || g_far.used + n > g_far.size) {
+        size_t sz = 16384;
+        void *p = mmap(nullptr, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        g_far.base = (uint8_t *)p;
+        g_far.size = sz;
+        g_far.used = 0;
+    }
+    void *r = g_far.base + g_far.used;
+    g_far.used += n;
+    return r;
+}
+
+// One page per near island region; islands are 16 bytes.
+struct NearPage {
+    uint8_t *base;
+    size_t used;
+};
+NearPage g_near[32];
+int g_near_count = 0;
+
+bool in_b_range(uintptr_t from, uintptr_t to) {
+    intptr_t d = (intptr_t)to - (intptr_t)from;
+    return d >= -(intptr_t)(128u << 20) + 4096 && d < (intptr_t)(128u << 20) - 4096;
+}
+
+void *alloc_near(uintptr_t pc, size_t n) {
+    for (int i = 0; i < g_near_count; i++) {
+        NearPage &p = g_near[i];
+        if (p.used + n <= 4096 && in_b_range(pc, (uintptr_t)p.base) && in_b_range(pc, (uintptr_t)p.base + 4096)) {
+            void *r = p.base + p.used;
+            p.used += n;
+            return r;
+        }
+    }
+    if (g_near_count >= 32) return nullptr;
+    // Find a free gap in /proc/self/maps within range.
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (!f) return nullptr;
+    uintptr_t prev_end = 0;
+    uintptr_t cand = 0;
+    char line[512];
+    const uintptr_t lo = pc > (120u << 20) ? pc - (120u << 20) : 0x10000;
+    const uintptr_t hi = pc + (120u << 20);
+    while (fgets(line, sizeof(line), f)) {
+        uintptr_t s = 0, e = 0;
+        if (sscanf(line, "%lx-%lx", &s, &e) != 2) continue;
+        if (prev_end && s > prev_end + 2 * 4096) {
+            uintptr_t gap_lo = prev_end + 4096, gap_hi = s - 4096;  // keep guard distance
+            uintptr_t a = gap_lo > lo ? gap_lo : lo;
+            uintptr_t b = gap_hi < hi ? gap_hi : hi;
+            if (a + 4096 <= b) {
+                a = (a + 4095) & ~uintptr_t(4095);
+                // prefer the gap nearest to pc
+                if (!cand || (a > pc ? a - pc : pc - a) < (cand > pc ? cand - pc : pc - cand)) cand = a;
+            }
+        }
+        prev_end = e;
+    }
+    fclose(f);
+    if (!cand) return nullptr;
+    void *p = mmap((void *)cand, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED) {
+        p = mmap((void *)cand, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        if (!in_b_range(pc, (uintptr_t)p)) {
+            munmap(p, 4096);
+            return nullptr;
+        }
+    }
+    g_near[g_near_count++] = {(uint8_t *)p, n};
+    return p;
+}
+
+// ---------------------------------------------------------------- emit helpers
+struct Emitter {
+    uint32_t *p;
+    void w(uint32_t v) { *p++ = v; }
+    void q(uint64_t v) {
+        memcpy(p, &v, 8);
+        p += 2;
+    }
+    // ldr xN, #8 ; b #12 ; .quad v
+    void load_imm(int reg, uint64_t v) {
+        w(0x58000040u | (uint32_t)reg);  // ldr xreg, [pc, #8]
+        w(0x14000003u);                  // b +12
+        q(v);
+    }
+    // absolute jump that does not need a BTI landing pad (ret x17)
+    void jump_abs(uint64_t to) {
+        w(0x58000051u);  // ldr x17, #8
+        w(0xd65f0220u);  // ret x17
+        q(to);
+    }
+    // absolute jump through x16 (br x16) for entering our own replacement code
+    void jump_abs_br(uint64_t to) {
+        w(0x58000050u);  // ldr x16, #8
+        w(0xd61f0200u);  // br x16
+        q(to);
+    }
+};
+
+int64_t sext(uint64_t v, int bits) {
+    uint64_t m = 1ull << (bits - 1);
+    return (int64_t)((v ^ m) - m);
+}
+
+// Relocates one instruction located at `pc` into e. Returns false if unsupported.
+bool relocate(Emitter &e, uint32_t ins, uintptr_t pc) {
+    // B / BL
+    if ((ins & 0x7c000000u) == 0x14000000u) {
+        uint64_t to = pc + (sext(ins & 0x03ffffffu, 26) << 2);
+        if (ins & 0x80000000u) {  // BL
+            e.load_imm(30, pc + 4);
+            e.jump_abs(to);
+        } else {
+            e.jump_abs(to);
+        }
+        return true;
+    }
+    // B.cond
+    if ((ins & 0xff000010u) == 0x54000000u) {
+        uint64_t to = pc + (sext((ins >> 5) & 0x7ffffu, 19) << 2);
+        e.w((ins & 0xff00001fu) | (2u << 5));  // b.cond +8
+        e.w(0x14000005u);                     // b +20 (skip taken block)
+        e.jump_abs(to);
+        return true;  // falls through to the generic "jump back" appended by caller
+    }
+    // CBZ/CBNZ
+    if ((ins & 0x7e000000u) == 0x34000000u) {
+        uint64_t to = pc + (sext((ins >> 5) & 0x7ffffu, 19) << 2);
+        e.w((ins & 0xff00001fu) | (2u << 5));
+        e.w(0x14000005u);
+        e.jump_abs(to);
+        return true;
+    }
+    // TBZ/TBNZ
+    if ((ins & 0x7e000000u) == 0x36000000u) {
+        uint64_t to = pc + (sext((ins >> 5) & 0x3fffu, 14) << 2);
+        e.w((ins & 0xfff8001fu) | (2u << 5));
+        e.w(0x14000005u);
+        e.jump_abs(to);
+        return true;
+    }
+    // ADR / ADRP
+    if ((ins & 0x1f000000u) == 0x10000000u) {
+        int rd = ins & 0x1f;
+        uint64_t imm = ((ins >> 29) & 3u) | (((ins >> 5) & 0x7ffffu) << 2);
+        uint64_t v;
+        if (ins & 0x80000000u) v = (pc & ~uint64_t(4095)) + (sext(imm, 21) << 12);
+        else v = pc + sext(imm, 21);
+        e.load_imm(rd, v);
+        return true;
+    }
+    // LDR (literal) GPR / LDRSW / PRFM / SIMD
+    if ((ins & 0x3b000000u) == 0x18000000u) {
+        int rt = ins & 0x1f;
+        uint64_t addr = pc + (sext((ins >> 5) & 0x7ffffu, 19) << 2);
+        uint32_t opc = ins >> 30;
+        bool simd = (ins >> 26) & 1;
+        e.load_imm(17, addr);
+        if (!simd) {
+            if (opc == 0) e.w(0xb9400000u | (17u << 5) | (uint32_t)rt);       // ldr wt, [x17]
+            else if (opc == 1) e.w(0xf9400000u | (17u << 5) | (uint32_t)rt);  // ldr xt, [x17]
+            else if (opc == 2) e.w(0xb9800000u | (17u << 5) | (uint32_t)rt);  // ldrsw xt, [x17]
+            else e.w(0xf9800000u | (17u << 5) | (uint32_t)rt);                // prfm
+        } else {
+            if (opc == 0) e.w(0xbd400000u | (17u << 5) | (uint32_t)rt);       // ldr st
+            else if (opc == 1) e.w(0xfd400000u | (17u << 5) | (uint32_t)rt);  // ldr dt
+            else if (opc == 2) e.w(0x3dc00000u | (17u << 5) | (uint32_t)rt);  // ldr qt
+            else return false;
+        }
+        return true;
+    }
+    // Anything else that reads PC is not expected in a prologue; copy verbatim.
+    // Reject returns/indirect branches (function too short to patch safely).
+    if ((ins & 0xfffffc1fu) == 0xd65f0000u || (ins & 0xfffffc1fu) == 0xd61f0000u ||
+        (ins & 0xfffffc1fu) == 0xd63f0000u)
+        return false;
+    e.w(ins);
+    return true;
+}
+
+bool write_code(void *addr, const void *src, size_t n) {
+    uintptr_t page = (uintptr_t)addr & ~uintptr_t(4095);
+    uintptr_t end = ((uintptr_t)addr + n + 4095) & ~uintptr_t(4095);
+    if (mprotect((void *)page, end - page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+        if (n == 4) __atomic_store_n((uint32_t *)addr, *(const uint32_t *)src, __ATOMIC_SEQ_CST);
+        else memcpy(addr, src, n);
+        mprotect((void *)page, end - page, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *)addr, (char *)addr + n);
+        return true;
+    }
+    // Fallback: /proc/self/mem ignores page protections (no execmod needed).
+    int fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t w = pwrite64(fd, src, n, (off64_t)(uintptr_t)addr);
+    close(fd);
+    if (w != (ssize_t)n) return false;
+    __builtin___clear_cache((char *)addr, (char *)addr + n);
+    return true;
+}
+
+} // namespace
+
+void *a64_resolve_tailcalls(void *fn) {
+    uintptr_t pc = (uintptr_t)fn;
+    for (int depth = 0; depth < 4 && pc; depth++) {
+        uint32_t i0 = *(const uint32_t *)pc;
+        uintptr_t at = pc;
+        if (i0 == kBtiC || i0 == kBtiJC || i0 == kBtiJ) {
+            at = pc + 4;
+            i0 = *(const uint32_t *)at;
+        }
+        if ((i0 & 0xfc000000u) == 0x14000000u) {  // unconditional B
+            pc = at + (sext(i0 & 0x03ffffffu, 26) << 2);
+            continue;
+        }
+        break;
+    }
+    return (void *)pc;
+}
+
+bool a64_hook(void *target_in, void *replacement, void **orig) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    uintptr_t target = (uintptr_t)a64_resolve_tailcalls(target_in);
+    if (!target) return false;
+    uint32_t *code = (uint32_t *)target;
+
+    // Keep a leading landing pad (BTI / PACIASP) in place: hook the next instruction.
+    uintptr_t patch = target;
+    if (code[0] == kBtiC || code[0] == kBtiJC || code[0] == kBtiJ) patch = target + 4;
+
+    // Trampoline: [relocated instruction(s)] + jump back.
+    uint32_t *tramp = (uint32_t *)alloc_far(128);
+    if (!tramp) return false;
+    Emitter e{tramp};
+    if (patch != target) {
+        // The original landing pad is executed by our callers? No: callers of the
+        // trampoline come from our code via BLR, so a BTI c is what we need first.
+        e.w(kBtiC);
+    }
+
+    void *island = alloc_near(patch, 16);
+    if (island) {
+        uint32_t ins = *(const uint32_t *)patch;
+        if (!relocate(e, ins, patch)) {
+            LOGW("hook %p: unsupported first instruction %08x", (void *)patch, ins);
+            return false;
+        }
+        e.jump_abs(patch + 4);
+        __builtin___clear_cache((char *)tramp, (char *)e.p);
+
+        Emitter ie{(uint32_t *)island};
+        ie.jump_abs_br((uint64_t)replacement);
+        __builtin___clear_cache((char *)island, (char *)island + 16);
+
+        int64_t off = (int64_t)((uintptr_t)island - patch);
+        uint32_t b = 0x14000000u | (uint32_t)((off >> 2) & 0x03ffffffu);
+        *orig = (patch != target) ? (void *)tramp : (void *)tramp;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!write_code((void *)patch, &b, 4)) {
+            LOGE("hook %p: cannot write code (errno %d)", (void *)patch, errno);
+            return false;
+        }
+        return true;
+    }
+
+    // Far patch: 16 bytes, requires 4 straight-line instructions.
+    for (int i = 0; i < 4; i++) {
+        uint32_t ins = ((const uint32_t *)patch)[i];
+        bool is_branch = (ins & 0x7c000000u) == 0x14000000u || (ins & 0xff000010u) == 0x54000000u ||
+                         (ins & 0x7e000000u) == 0x34000000u || (ins & 0x7e000000u) == 0x36000000u ||
+                         (ins & 0xfffffc1fu) == 0xd65f0000u || (ins & 0xfffffc1fu) == 0xd61f0000u;
+        if (is_branch && i < 3) {
+            LOGW("hook %p: too short for a far patch", (void *)patch);
+            return false;
+        }
+        if (!relocate(e, ins, patch + 4 * i)) return false;
+    }
+    e.jump_abs(patch + 16);
+    __builtin___clear_cache((char *)tramp, (char *)e.p);
+    uint32_t far[4];
+    Emitter fe{far};
+    fe.jump_abs_br((uint64_t)replacement);
+    *orig = tramp;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!write_code((void *)patch, far, 16)) return false;
+    return true;
+}

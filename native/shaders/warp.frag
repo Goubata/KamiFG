@@ -1,0 +1,188 @@
+#version 320 es
+precision highp float;
+precision highp int;
+// Frame synthesis at time t in (0,1) between real frames A (t=0) and B (t=1).
+//
+// Candidates (each gives a pair of samples ca from A, cb from B):
+//   zero motion, GPU block flow, NPU learned flow, and -- where nothing matches --
+//   the four surrounding GPU grid vectors (motion-boundary repair).
+// The candidate whose two samples agree best wins (photometric consistency). This
+// keeps static HUD/UI pixels exact, lets NPU and GPU flow cover for each other per
+// pixel, and never invents content that is in neither frame.
+layout(location = 0) out mediump vec4 outColor;
+
+layout(binding = 0) uniform mediump sampler2D A;
+layout(binding = 1) uniform mediump sampler2D B;
+layout(binding = 2) uniform sampler2D gpuFlow;  // xy: centred half displacement (full px)
+layout(binding = 3) uniform sampler2D npuFlow;  // xy: F(.5->0), zw: F(.5->1) (full px)
+layout(binding = 4) uniform mediump sampler2D npuMask;
+layout(binding = 5, std430) readonly buffer Stats { uint s[]; } stats;
+
+layout(push_constant) uniform P {
+    vec2 inv_size;
+    float t;
+    int flags;        // 1 gpu, 2 npu, 4 hud protect, 8 scene cut, 16 boundary repair, 32 sharp resample, 64 patch selection, 128 HDR out, 256 sRGB target
+    ivec2 gsize;      // GPU flow grid size
+    int stats_base;
+    float occl;       // occlusion sharpening strength
+} pc;
+
+mediump vec4 ca_best, cb_best;
+mediump float err_best;
+float wa_hint;  // -1 = use time weights, otherwise weight of A from NPU mask
+vec2 fa_best, fb_best;
+
+// Catmull-Rom (5 bilinear taps): generated frames keep the sharpness of real ones, so
+// the output does not alternate sharp/soft (perceived as shimmer and lost smoothness)
+mediump vec4 sample_cr(mediump sampler2D tex, vec2 px) {
+    vec2 tsz = 1.0 / pc.inv_size;
+    vec2 t1 = floor(px - 0.5) + 0.5;
+    vec2 f = px - t1;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 p0 = (t1 - 1.0) * pc.inv_size, p3 = (t1 + 2.0) * pc.inv_size;
+    vec2 p12 = (t1 + w2 / w12) * pc.inv_size;
+    vec4 r = texture(tex, vec2(p12.x, p0.y)) * (w12.x * w0.y) + texture(tex, vec2(p0.x, p12.y)) * (w0.x * w12.y) +
+             texture(tex, p12) * (w12.x * w12.y) + texture(tex, vec2(p3.x, p12.y)) * (w3.x * w12.y) +
+             texture(tex, vec2(p12.x, p3.y)) * (w12.x * w3.y);
+    float n = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return clamp(r / n, 0.0, 1.0);
+}
+
+mediump float diff(mediump vec4 a, mediump vec4 b) {
+    mediump vec3 d = abs(a.rgb - b.rgb);
+    return d.r * 0.3 + d.g * 0.55 + d.b * 0.15;
+}
+
+void try_cand(vec2 p, vec2 fa, vec2 fb, float bias, float hint) {
+    mediump vec4 a = texture(A, (p + fa) * pc.inv_size);
+    mediump vec4 b = texture(B, (p + fb) * pc.inv_size);
+    mediump float e = diff(a, b);
+    if ((pc.flags & 64) != 0) {
+        // patch consistency: two diagonal bilinear taps (each a 2x2 footprint) make the
+        // choice robust in flat/repetitive texture -- no isolated wrong-vector pixels
+        vec2 o1 = vec2(1.5, 1.5), o2 = vec2(-1.5, 1.5);
+        e = e * 0.5 + 0.25 * (diff(texture(A, (p + fa + o1) * pc.inv_size), texture(B, (p + fb + o1) * pc.inv_size)) +
+                              diff(texture(A, (p + fa - o1) * pc.inv_size), texture(B, (p + fb - o1) * pc.inv_size))) * 0.5 +
+            0.25 * (diff(texture(A, (p + fa + o2) * pc.inv_size), texture(B, (p + fb + o2) * pc.inv_size)) +
+                    diff(texture(A, (p + fa - o2) * pc.inv_size), texture(B, (p + fb - o2) * pc.inv_size))) * 0.5;
+    }
+    e += bias;
+    if (e < err_best) {
+        err_best = e;
+        ca_best = a;
+        cb_best = b;
+        wa_hint = hint;
+        fa_best = fa;
+        fb_best = fb;
+    }
+}
+
+void synth() {
+    vec2 p = gl_FragCoord.xy;
+    float t = pc.t;
+
+    if ((pc.flags & 8) != 0) {
+        uint n = max(stats.s[pc.stats_base + 2], 1u);
+        float best = float(stats.s[pc.stats_base + 0]) / (4096.0 * float(n));
+        float zero = float(stats.s[pc.stats_base + 1]) / (4096.0 * float(n));
+        // after motion compensation the frames still disagree strongly: scene cut
+        if (best > 0.11 && best > zero * 0.75) {
+            outColor = t < 0.5 ? texture(A, p * pc.inv_size) : texture(B, p * pc.inv_size);
+            return;
+        }
+    }
+
+    err_best = 1e9;
+    wa_hint = -1.0;
+
+    // zero motion: exact for static content; slight preference only with HUD protection
+    try_cand(p, vec2(0.0), vec2(0.0), (pc.flags & 4) != 0 ? -0.004 : 0.002, -1.0);
+
+    if ((pc.flags & 1) != 0) {
+        vec2 c = texture(gpuFlow, p * pc.inv_size).xy;
+        // still pixel fast path: both frames agree in place and the local motion is
+        // ~zero -- nothing can pass through here, the remaining candidates are skipped
+        if (err_best < 0.006 && dot(c, c) < 0.0625) {
+            outColor = mix(ca_best, cb_best, t);
+            return;
+        }
+        try_cand(p, -2.0 * t * c, 2.0 * (1.0 - t) * c, 0.0, -1.0);
+    }
+    if ((pc.flags & 2) != 0) {
+        vec4 f = texture(npuFlow, p * pc.inv_size);
+        float m = texture(npuMask, p * pc.inv_size).r;
+        try_cand(p, 2.0 * t * f.xy, 2.0 * (1.0 - t) * f.zw, -0.001, m);
+    }
+
+    // motion boundary repair: bilinear flow mixes two motions at object edges; where the
+    // surrounding grid vectors really differ, try each pure vector instead. Smoothly
+    // moving texture (all neighbours alike) skips the extra colour fetches entirely.
+    if ((pc.flags & 17) == 17 && err_best > 0.035) {
+        vec2 gp = p * pc.inv_size * vec2(pc.gsize) - 0.5;
+        ivec2 g0 = ivec2(floor(gp));
+        vec2 c0 = texelFetch(gpuFlow, clamp(g0, ivec2(0), pc.gsize - 1), 0).xy;
+        vec2 c1 = texelFetch(gpuFlow, clamp(g0 + ivec2(1, 0), ivec2(0), pc.gsize - 1), 0).xy;
+        vec2 c2 = texelFetch(gpuFlow, clamp(g0 + ivec2(0, 1), ivec2(0), pc.gsize - 1), 0).xy;
+        vec2 c3 = texelFetch(gpuFlow, clamp(g0 + ivec2(1, 1), ivec2(0), pc.gsize - 1), 0).xy;
+        vec2 lo = min(min(c0, c1), min(c2, c3)), hi = max(max(c0, c1), max(c2, c3));
+        if (max(hi.x - lo.x, hi.y - lo.y) > 0.5) {  // > 1 px of displacement disagreement
+            try_cand(p, -2.0 * t * c0, 2.0 * (1.0 - t) * c0, 0.002, -1.0);
+            try_cand(p, -2.0 * t * c1, 2.0 * (1.0 - t) * c1, 0.002, -1.0);
+            try_cand(p, -2.0 * t * c2, 2.0 * (1.0 - t) * c2, 0.002, -1.0);
+            try_cand(p, -2.0 * t * c3, 2.0 * (1.0 - t) * c3, 0.002, -1.0);
+        }
+    }
+
+    // blend weights: temporal distance, sharpened toward the nearer frame where the
+    // two warped samples disagree (occlusion / disocclusion) to avoid ghosting
+    float wb = t;
+    if (wa_hint >= 0.0) {
+        float a = (1.0 - t) * wa_hint, b = t * (1.0 - wa_hint);
+        wb = b / max(a + b, 1e-4);
+    }
+    float k = 1.0 + pc.occl * smoothstep(0.03, 0.15, err_best);
+    wb = clamp((wb - 0.5) * k + 0.5, 0.0, 1.0);
+    if ((pc.flags & 32) != 0) {
+        // sharp resample of the winner only (bilinear stays for the candidate search);
+        // a frame whose weight is negligible is not refetched
+        if (wb < 0.98) ca_best = sample_cr(A, p + fa_best);
+        if (wb > 0.02) cb_best = sample_cr(B, p + fb_best);
+    }
+    outColor = mix(ca_best, cb_best, wb);
+}
+
+// ---- SDR -> HDR (HLG, BT.2020) output: inverse tone mapping that keeps the SDR look
+// for midtones and expands highlights into the panel's HDR headroom
+vec3 srgb_to_linear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
+vec3 linear_to_srgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
+
+float hlg_oetf(float e) {
+    const float a = 0.17883277, b = 0.28466892, c = 0.55991073;
+    return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : a * log(12.0 * e - b) + c;
+}
+
+vec3 to_hdr(vec3 c) {
+    vec3 lin = (pc.flags & 256) != 0 ? c : srgb_to_linear(clamp(c, 0.0, 1.0));
+    // BT.709 -> BT.2020 primaries
+    const mat3 M = mat3(0.6274, 0.0691, 0.0164,
+                        0.3293, 0.9195, 0.0880,
+                        0.0433, 0.0114, 0.8956);
+    vec3 r = max(M * lin, 0.0);
+    // highlight expansion: SDR white sits at HLG reference white (E = 0.26, signal 0.75);
+    // the brightest ~30% of the range is lifted smoothly toward the peak
+    float y = dot(r, vec3(0.2627, 0.6780, 0.0593));
+    float boost = 1.0 + 2.6 * smoothstep(0.62, 1.0, y) * smoothstep(0.62, 1.0, y);
+    vec3 e = min(r * 0.26 * boost, vec3(1.0));
+    vec3 sig = vec3(hlg_oetf(e.r), hlg_oetf(e.g), hlg_oetf(e.b));
+    // an sRGB attachment re-encodes what we write: hand it the value that encodes to sig
+    return (pc.flags & 256) != 0 ? srgb_to_linear(sig) : sig;
+}
+
+void main() {
+    synth();
+    if ((pc.flags & 128) != 0) outColor.rgb = to_hdr(outColor.rgb);
+}

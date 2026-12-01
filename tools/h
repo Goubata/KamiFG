@@ -1,0 +1,3 @@
+#!/bin/bash
+# Run a command in the host Android root shell (KernelSU domain). Usage: h 'cmd'
+printf '%s\n' "${KFG_SUDO_PASS:?set KFG_SUDO_PASS}" | sudo -S -p '' chroot /proc/1/root /system/bin/sh -c "export PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin:/data/adb/ksu/bin; $*"

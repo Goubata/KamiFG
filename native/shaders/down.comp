@@ -1,0 +1,16 @@
+#version 450
+// Luma pyramid: level j -> j+1 (2x2 box via one bilinear tap).
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, r8) uniform writeonly image2D dst;
+layout(push_constant) uniform P {
+    ivec2 dsize;
+    vec2 inv_src;
+} pc;
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= pc.dsize.x || g.y >= pc.dsize.y) return;
+    vec2 uv = (vec2(g) * 2.0 + 1.0) * pc.inv_src;
+    imageStore(dst, g, vec4(texture(src, uv).r));
+}

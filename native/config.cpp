@@ -1,0 +1,140 @@
+#include "config.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+namespace {
+
+int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+int parse_enum(const char *v, const char *const *names, int count, int fallback) {
+    for (int i = 0; i < count; i++)
+        if (strcasecmp(v, names[i]) == 0) return i;
+    char *end = nullptr;
+    long n = strtol(v, &end, 10);
+    if (end != v && n >= 0 && n < count) return (int)n;
+    return fallback;
+}
+
+bool parse_bool(const char *v) {
+    return strcasecmp(v, "1") == 0 || strcasecmp(v, "true") == 0 || strcasecmp(v, "on") == 0 ||
+           strcasecmp(v, "yes") == 0;
+}
+
+void apply(FgConfig *c, const char *k, const char *v) {
+    static const char *const engines[] = {"gpu", "npu", "hybrid"};
+    static const char *const modes[] = {"target", "multiplier", "auto"};
+    static const char *const qualities[] = {"performance", "balanced", "quality", "ultra"};
+    static const char *const perfs[] = {"efficient", "balanced", "burst"};
+    long n = strtol(v, nullptr, 10);
+    if (!strcmp(k, "enabled")) c->targeted = parse_bool(v);
+    else if (!strcmp(k, "engine")) c->engine = parse_enum(v, engines, 3, c->engine);
+    else if (!strcmp(k, "mode")) c->mode = parse_enum(v, modes, 3, c->mode);
+    else if (!strcmp(k, "target_fps")) c->target_fps = clampi((int)n, 30, 240);
+    else if (!strcmp(k, "multiplier")) c->multiplier = clampi((int)n, 2, 8);
+    else if (!strcmp(k, "max_gen")) c->max_gen = clampi((int)n, 1, 7);
+    else if (!strcmp(k, "quality")) c->quality = parse_enum(v, qualities, 4, c->quality);
+    else if (!strcmp(k, "hud_protect")) c->hud_protect = parse_bool(v);
+    else if (!strcmp(k, "scene_cut")) c->scene_cut = parse_bool(v);
+    else if (!strcmp(k, "passthrough_above")) c->passthrough_above = parse_bool(v);
+    else if (!strcmp(k, "min_source_fps")) c->min_source_fps = clampi((int)n, 0, 120);
+    else if (!strcmp(k, "frame_rate_vote")) c->frame_rate_vote = parse_bool(v);
+    else if (!strcmp(k, "display_timing")) c->display_timing = parse_bool(v);
+    else if (!strcmp(k, "latency_margin_us")) c->latency_margin_us = clampi((int)n, 0, 20000);
+    else if (!strcmp(k, "npu_perf")) c->npu_perf = parse_enum(v, perfs, 3, c->npu_perf);
+    else if (!strcmp(k, "npu_model")) c->npu_model = clampi((int)n, 0, 3);
+    else if (!strcmp(k, "force_fifo")) c->force_fifo = parse_bool(v);
+    else if (!strcmp(k, "extra_images")) c->extra_images = clampi((int)n, 2, 4);
+    else if (!strcmp(k, "high_priority")) c->high_priority = parse_bool(v);
+    else if (!strcmp(k, "stats")) c->stats = parse_bool(v);
+    else if (!strcmp(k, "debug_log")) c->debug_log = parse_bool(v);
+    else if (!strcmp(k, "gl")) c->gl = parse_bool(v);
+    else if (!strcmp(k, "hdr")) c->hdr = parse_bool(v);
+}
+
+char *trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+    return s;
+}
+
+bool read_file(const char *path, char *buf, size_t cap, size_t *len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off + 1 < cap) {
+        ssize_t r = read(fd, buf + off, cap - 1 - off);
+        if (r <= 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    buf[off] = 0;
+    *len = off;
+    return true;
+}
+
+bool valid_pkg(const char *pkg) {
+    if (!pkg || !*pkg || strlen(pkg) >= 128) return false;
+    for (const char *p = pkg; *p; p++) {
+        char ch = *p;
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' ||
+              ch == '_'))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+void fg_config_parse(FgConfig *c, const char *text, size_t len) {
+    char line[512];
+    size_t i = 0;
+    while (i < len) {
+        size_t j = 0;
+        while (i < len && text[i] != '\n') {
+            if (j + 1 < sizeof(line)) line[j++] = text[i];
+            i++;
+        }
+        i++;
+        line[j] = 0;
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = trim(line), *v = trim(eq + 1);
+        if (*k) apply(c, k, v);
+    }
+}
+
+bool fg_config_load_for(FgConfig *c, const char *pkg) {
+    fg_config_defaults(c);
+    if (!valid_pkg(pkg)) return false;
+    static char buf[16384];
+    size_t len = 0;
+    if (read_file(KAMIFG_DATA_DIR "/global.conf", buf, sizeof(buf), &len)) {
+        int targeted = c->targeted;
+        fg_config_parse(c, buf, len);
+        c->targeted = targeted;  // "enabled" in global.conf means the master switch, see below
+    }
+    bool master = true;
+    if (read_file(KAMIFG_DATA_DIR "/global.conf", buf, sizeof(buf), &len)) {
+        FgConfig g;
+        fg_config_defaults(&g);
+        g.targeted = 1;
+        fg_config_parse(&g, buf, len);
+        master = g.targeted != 0;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), KAMIFG_DATA_DIR "/apps/%s.conf", pkg);
+    if (!read_file(path, buf, sizeof(buf), &len)) return false;
+    c->targeted = 1;  // a per-app file exists: enabled unless it says enabled=0
+    fg_config_parse(c, buf, len);
+    if (!master) c->targeted = 0;
+    snprintf(c->package, sizeof(c->package), "%s", pkg);
+    return c->targeted != 0;
+}

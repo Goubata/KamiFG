@@ -1,0 +1,1909 @@
+// KamiFG frame generation engine (per swapchain).
+//
+// Pipeline for every real frame n presented by the game:
+//   app thread : copy swapchain image -> history slot, build luma pyramid   (app queue)
+//   pacer      : symmetric hierarchical motion estimation for pair (n-1, n) (private queue)
+//                + packs the NPU tensor; NPU worker runs the learned flow concurrently
+//   pacer      : on a fixed output clock (target fps), maps each display tick to a time
+//                tau on the source timeline delayed by ~one source interval, presents
+//                the real frame when tau passes it, otherwise synthesises the frame at
+//                alpha = (tau - t_a) / (t_b - t_a). Works for ANY and variable source fps.
+#include <android/log.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+
+#include "fg.h"
+#include "log.h"
+#include "npu.h"
+#include "shaders_spv.h"
+
+void (*g_kfg_present_observer)(int, uint64_t, uint64_t, float, uint32_t, uint32_t) = nullptr;
+void (*g_kfg_timing_observer)(uint32_t, uint64_t, uint64_t) = nullptr;
+thread_local int64_t g_kfg_present_timestamp = 0;
+
+namespace {
+
+constexpr int S = 4;          // history slots
+constexpr int MAXL = 7;       // pyramid levels
+constexpr int K = 8;          // in-flight private-queue submissions
+constexpr int ACQ = 4;        // acquire semaphores
+
+int64_t now_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+void sleep_until(int64_t t) {
+    timespec ts{(time_t)(t / 1000000000LL), (long)(t % 1000000000LL)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+}
+
+bool is_srgb(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct Img {
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t w = 0, h = 0;
+};
+
+struct Buf {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *map = nullptr;
+    VkDeviceSize size = 0;
+    bool coherent = true;
+};
+
+struct Pipe {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+};
+
+// push constant blocks (std430-compatible layouts)
+struct PcLuma { int32_t dw, dh; float isx, isy; int32_t srgb; int32_t pad[3]; };
+struct PcDown { int32_t dw, dh; float isx, isy; };
+struct PcMe {
+    int32_t lw, lh, gw, gh, cw, ch;
+    float lscale;
+    int32_t mode, radius, refine;
+    float lambda;
+    int32_t flags, stats_base;
+    float pad;
+};
+struct PcSmooth { int32_t gw, gh; };
+struct PcPack { int32_t tw, th, transpose, srgb; float isx, isy, fx, fy; };
+struct PcDec {
+    int32_t tw, th, channels, transpose;
+    float qscale, qoffset, fx, fy;
+    int32_t ch[4];
+    float sgn[4];
+    int32_t kind, mask_ch;
+    float mask_pol, bias;
+};
+struct PcWarp { float isx, isy, t; int32_t flags; int32_t gw, gh, stats_base; float occl; };
+
+struct Frame {
+    uint64_t seq = 0;
+    int64_t t_app = 0;   // CPU time of the present call
+    int64_t t_s = 0;     // smoothed source timestamp
+    uint32_t idx = 0;    // swapchain image index
+    int slot = -1;       // history slot (-1 = not captured)
+    bool presented = false;  // its application image has been presented (released)
+    bool shown = false;      // its exact content has been displayed
+    bool flow = false;   // flow for (prev, this) submitted
+    uint64_t flow_sub = 0;  // private submission that computed it
+    std::vector<VkSemaphore> waits;  // only for uncaptured frames
+};
+
+} // namespace
+
+struct FgSwapchain {
+    DeviceData *dd = nullptr;
+    DeviceFns *f = nullptr;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    VkExtent2D ext{};
+    ANativeWindow *win = nullptr;
+    bool srgb = false;
+    int hdr_on = -1;            // dataspace currently set by us (-1 = untouched)
+    int32_t ds_orig = -1;       // the window's dataspace before HDR
+    bool ok = false;
+    FgConfig cfg;
+
+    std::vector<VkImage> scimg;
+    std::vector<VkImageView> scview;
+    std::vector<VkFramebuffer> fb;
+    std::vector<VkSemaphore> presentSem;  // per image: capture -> real present
+    std::vector<VkSemaphore> renderSem;   // per image: synthesis -> present
+
+    Img hist[S];
+    Img pyr[S][MAXL];
+    int nlev = 0, jf = 0;
+    uint32_t lw[MAXL]{}, lh[MAXL]{}, gw[MAXL]{}, gh[MAXL]{};
+    Img flowTmp[MAXL], flowLvl[MAXL];
+    Img flowFinal[S];
+    bool finalValid[S]{};
+    Buf stats;
+    Img dummyFlow, dummyMask;
+
+    // NPU
+    bool npu_on = false;
+    NpuFlow *npu = nullptr;
+    int tw = 0, th = 0, tc = 0;   // input tensor
+    int tow = 0, toh = 0;         // output tensor
+    bool transpose = false;
+    Buf pack[2], nout[2], prior[2];
+    Img npuFlow[2], npuMask[2], npuFb;
+    uint64_t npu_fb_seq = 0;  // pair whose NPU flow is in npuFb
+    std::atomic<uint64_t> npu_done_seq[2]{{0}, {0}};
+    uint64_t npu_decoded_seq[2]{0, 0};
+
+    VkSampler samp = VK_NULL_HANDLE;
+    Pipe pLuma, pDown, pMe, pSmooth, pPack, pDec, pWarp;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkShaderModule modules[8]{};
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkDescriptorSet sLuma[S]{}, sDown[S][MAXL]{}, sMe[S][MAXL]{}, sSmooth[S][MAXL]{}, sPack[S][2]{}, sDec[2]{},
+        sWarp[S][2]{};
+
+    VkCommandPool capPool = VK_NULL_HANDLE, ourPool = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> capCmd;  // [image][slot]
+    VkFence capFence[S]{};
+    bool capPending[S]{};
+    VkSemaphore capSem[S]{};
+
+    VkCommandBuffer subCmd[K]{};
+    VkQueryPool qpool = VK_NULL_HANDLE;  // 2 timestamps per ring entry
+    int subKind[K]{};                    // 0 other, 1 flow, 2 generated frame
+    double ts_period_ns = 1.0;
+    VkFence subFence[K]{};
+    uint64_t subNo[K]{};
+    uint64_t submitted = 0;
+    std::mutex sub_mu;
+    std::atomic<uint64_t> slotUse[S]{};  // last private submission number reading the slot
+    std::atomic<uint64_t> decodeSub[2]{};  // last submission that decoded nout[p]
+    VkSemaphore acqSem[ACQ]{};
+    int acqNext = 0;
+
+    // pacing
+    std::mutex sc_mu;  // swapchain ownership for present/acquire by us vs. app present
+    std::mutex in_mu;
+    std::condition_variable in_cv;
+    std::deque<Frame> incoming;
+    std::deque<Frame> frames;
+    std::thread pacer, npu_thread;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> capture_on{false};
+    std::atomic<VkResult> result{VK_SUCCESS};
+    std::atomic<uint64_t> seq{0};
+    std::atomic<uint64_t> oldest_needed{0};  // oldest frame the pacer may still read
+    uint64_t prev_captured_seq = 0;
+    int64_t D = 0;          // source interval estimate (ns)
+    int64_t last_t_s = 0, last_t_app = 0;
+    int64_t refresh = 0;    // display refresh period (ns)
+    int64_t refresh_t = 0;  // last refresh re-read
+    int thermal = 0;        // AThermal status
+    int64_t extra_margin = 0;
+    int stable_ticks = 0;
+    bool fg_mode = false;
+    int64_t phase_bias = 0;
+    uint32_t present_id = 1;
+
+    // NPU job mailbox
+    std::mutex npu_mu;
+    std::condition_variable npu_cv;
+    bool npu_job = false;
+    uint64_t npu_job_seq = 0, npu_job_sub = 0;
+    int npu_job_par = 0;
+    bool npu_busy = false;
+
+    FgStats st;
+    int64_t stats_t = 0;
+    uint32_t stats_real = 0, stats_gen = 0;
+    std::string stats_path;
+
+    // ADPF
+    void *hint = nullptr;
+};
+
+namespace {
+
+// ------------------------------------------------------------------ resources
+uint32_t find_mem(DeviceData *dd, uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags *got = nullptr) {
+    for (uint32_t i = 0; i < dd->mem.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (dd->mem.memoryTypes[i].propertyFlags & want) == want) {
+            if (got) *got = dd->mem.memoryTypes[i].propertyFlags;
+            return i;
+        }
+    return UINT32_MAX;
+}
+
+bool make_img(FgSwapchain *s, Img &im, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage) {
+    auto &f = *s->f;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (f.CreateImage(s->dev, &ci, nullptr, &im.img) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    f.GetImageMemoryRequirements(s->dev, im.img, &mr);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = find_mem(s->dd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX) ai.memoryTypeIndex = find_mem(s->dd, mr.memoryTypeBits, 0);
+    if (f.AllocateMemory(s->dev, &ai, nullptr, &im.mem) != VK_SUCCESS) return false;
+    f.BindImageMemory(s->dev, im.img, im.mem, 0);
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = im.img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = fmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (f.CreateImageView(s->dev, &vi, nullptr, &im.view) != VK_SUCCESS) return false;
+    im.w = w;
+    im.h = h;
+    return true;
+}
+
+void free_img(FgSwapchain *s, Img &im) {
+    auto &f = *s->f;
+    if (im.view) f.DestroyImageView(s->dev, im.view, nullptr);
+    if (im.img) f.DestroyImage(s->dev, im.img, nullptr);
+    if (im.mem) f.FreeMemory(s->dev, im.mem, nullptr);
+    im = Img{};
+}
+
+bool make_buf(FgSwapchain *s, Buf &b, VkDeviceSize size, VkBufferUsageFlags usage, bool host, bool cached) {
+    auto &f = *s->f;
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = size;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (f.CreateBuffer(s->dev, &ci, nullptr, &b.buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    f.GetBufferMemoryRequirements(s->dev, b.buf, &mr);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = mr.size;
+    VkMemoryPropertyFlags got = 0;
+    if (host) {
+        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                     (cached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        ai.memoryTypeIndex = find_mem(s->dd, mr.memoryTypeBits, want, &got);
+        if (ai.memoryTypeIndex == UINT32_MAX)
+            ai.memoryTypeIndex = find_mem(s->dd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &got);
+    } else {
+        ai.memoryTypeIndex = find_mem(s->dd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &got);
+    }
+    if (ai.memoryTypeIndex == UINT32_MAX) return false;
+    if (f.AllocateMemory(s->dev, &ai, nullptr, &b.mem) != VK_SUCCESS) return false;
+    f.BindBufferMemory(s->dev, b.buf, b.mem, 0);
+    b.size = size;
+    b.coherent = (got & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    if (host && f.MapMemory(s->dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map) != VK_SUCCESS) return false;
+    return true;
+}
+
+void free_buf(FgSwapchain *s, Buf &b) {
+    auto &f = *s->f;
+    if (b.map) f.UnmapMemory(s->dev, b.mem);
+    if (b.buf) f.DestroyBuffer(s->dev, b.buf, nullptr);
+    if (b.mem) f.FreeMemory(s->dev, b.mem, nullptr);
+    b = Buf{};
+}
+
+VkShaderModule make_module(FgSwapchain *s, const uint32_t *code, size_t bytes) {
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = bytes;
+    ci.pCode = code;
+    VkShaderModule m = VK_NULL_HANDLE;
+    s->f->CreateShaderModule(s->dev, &ci, nullptr, &m);
+    return m;
+}
+
+// types: 'c' combined image sampler, 's' storage image, 'b' storage buffer
+bool make_layout(FgSwapchain *s, Pipe &p, const char *types, VkShaderStageFlags stage, uint32_t pc_size) {
+    VkDescriptorSetLayoutBinding b[8]{};
+    uint32_t n = (uint32_t)strlen(types);
+    for (uint32_t i = 0; i < n; i++) {
+        b[i].binding = i;
+        b[i].descriptorType = types[i] == 'c'   ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                              : types[i] == 's' ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = stage;
+    }
+    VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dci.bindingCount = n;
+    dci.pBindings = b;
+    if (s->f->CreateDescriptorSetLayout(s->dev, &dci, nullptr, &p.dsl) != VK_SUCCESS) return false;
+    VkPushConstantRange pr{stage, 0, pc_size};
+    VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    lci.setLayoutCount = 1;
+    lci.pSetLayouts = &p.dsl;
+    lci.pushConstantRangeCount = 1;
+    lci.pPushConstantRanges = &pr;
+    return s->f->CreatePipelineLayout(s->dev, &lci, nullptr, &p.layout) == VK_SUCCESS;
+}
+
+bool make_compute(FgSwapchain *s, Pipe &p, VkShaderModule m, const char *types, uint32_t pc_size) {
+    if (!m || !make_layout(s, p, types, VK_SHADER_STAGE_COMPUTE_BIT, pc_size)) return false;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = m;
+    ci.stage.pName = "main";
+    ci.layout = p.layout;
+    return s->f->CreateComputePipelines(s->dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipe) == VK_SUCCESS;
+}
+
+bool make_warp(FgSwapchain *s, VkShaderModule vs, VkShaderModule fs) {
+    auto &f = *s->f;
+    VkAttachmentDescription att{};
+    att.format = s->fmt;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    VkRenderPassCreateInfo rci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rci.attachmentCount = 1;
+    rci.pAttachments = &att;
+    rci.subpassCount = 1;
+    rci.pSubpasses = &sub;
+    rci.dependencyCount = 1;
+    rci.pDependencies = &dep;
+    if (f.CreateRenderPass(s->dev, &rci, nullptr, &s->rp) != VK_SUCCESS) return false;
+    if (!make_layout(s, s->pWarp, "cccccb", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
+
+    VkPipelineShaderStageCreateInfo st[2]{};
+    st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    st[0].module = vs;
+    st[0].pName = "main";
+    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st[1].module = fs;
+    st[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xf;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    ds.dynamicStateCount = 2;
+    ds.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gci.stageCount = 2;
+    gci.pStages = st;
+    gci.pVertexInputState = &vin;
+    gci.pInputAssemblyState = &ia;
+    gci.pViewportState = &vp;
+    gci.pRasterizationState = &rs;
+    gci.pMultisampleState = &ms;
+    gci.pColorBlendState = &cb;
+    gci.pDynamicState = &ds;
+    gci.layout = s->pWarp.layout;
+    gci.renderPass = s->rp;
+    return f.CreateGraphicsPipelines(s->dev, VK_NULL_HANDLE, 1, &gci, nullptr, &s->pWarp.pipe) == VK_SUCCESS;
+}
+
+VkDescriptorSet alloc_set(FgSwapchain *s, Pipe &p) {
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = s->dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &p.dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (s->f->AllocateDescriptorSets(s->dev, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return set;
+}
+
+struct Wr {
+    enum Kind { C, SI, SB } k;
+    VkImageView v;
+    VkBuffer b;
+};
+Wr C(const Img &i) { return {Wr::C, i.view, VK_NULL_HANDLE}; }
+Wr SI(const Img &i) { return {Wr::SI, i.view, VK_NULL_HANDLE}; }
+Wr SB(const Buf &b) { return {Wr::SB, VK_NULL_HANDLE, b.buf}; }
+
+void write_set(FgSwapchain *s, VkDescriptorSet set, std::initializer_list<Wr> ws) {
+    VkWriteDescriptorSet w[8]{};
+    VkDescriptorImageInfo ii[8]{};
+    VkDescriptorBufferInfo bi[8]{};
+    uint32_t n = 0;
+    for (const Wr &x : ws) {
+        w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[n].dstSet = set;
+        w[n].dstBinding = n;
+        w[n].descriptorCount = 1;
+        if (x.k == Wr::SB) {
+            w[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bi[n] = {x.b, 0, VK_WHOLE_SIZE};
+            w[n].pBufferInfo = &bi[n];
+        } else {
+            w[n].descriptorType =
+                x.k == Wr::C ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            ii[n] = {x.k == Wr::C ? s->samp : VK_NULL_HANDLE, x.v, VK_IMAGE_LAYOUT_GENERAL};
+            w[n].pImageInfo = &ii[n];
+        }
+        n++;
+    }
+    s->f->UpdateDescriptorSets(s->dev, n, w, 0, nullptr);
+}
+
+void barrier_compute(FgSwapchain *s, VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    s->f->CmdPipelineBarrier(cb, src, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+void img_barrier(FgSwapchain *s, VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to,
+                 VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = sa;
+    b.dstAccessMask = da;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    s->f->CmdPipelineBarrier(cb, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+uint32_t groups(uint32_t n, uint32_t g) { return (n + g - 1) / g; }
+
+// ------------------------------------------------------------------ private submissions
+bool queue_submit(FgSwapchain *s, const VkSubmitInfo &si, VkFence fence) {
+    DeviceData *dd = s->dd;
+    std::unique_lock<std::mutex> lk(dd->queue_mu, std::defer_lock);
+    if (dd->shared_queue) lk.lock();
+    return s->f->QueueSubmit(dd->queue, 1, &si, fence) == VK_SUCCESS;
+}
+
+// Begins a private command buffer. Returns ring index.
+int sub_begin(FgSwapchain *s, VkCommandBuffer *out, int kind = 0) {
+    std::lock_guard<std::mutex> lk(s->sub_mu);
+    int k = (int)(s->submitted % K);
+    if (s->subNo[k]) {
+        s->f->WaitForFences(s->dev, 1, &s->subFence[k], VK_TRUE, UINT64_MAX);
+        if (s->qpool && s->subKind[k]) {
+            uint64_t q[2] = {0, 0};
+            if (s->f->GetQueryPoolResults(s->dev, s->qpool, (uint32_t)k * 2, 2, sizeof(q), q, sizeof(uint64_t),
+                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && q[1] > q[0]) {
+                float ms = (float)((q[1] - q[0]) * s->ts_period_ns / 1e6);
+                std::atomic<float> &acc = s->subKind[k] == 1 ? s->st.gpu_flow_ms : s->st.gpu_gen_ms;
+                float prev = acc.load();
+                acc = prev == 0 ? ms : prev * 0.9f + ms * 0.1f;
+            }
+        }
+    }
+    s->f->ResetFences(s->dev, 1, &s->subFence[k]);
+    s->f->ResetCommandBuffer(s->subCmd[k], 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    s->f->BeginCommandBuffer(s->subCmd[k], &bi);
+    s->subKind[k] = s->qpool ? kind : 0;
+    if (s->subKind[k]) {
+        s->f->CmdResetQueryPool(s->subCmd[k], s->qpool, (uint32_t)k * 2, 2);
+        s->f->CmdWriteTimestamp(s->subCmd[k], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, (uint32_t)k * 2);
+    }
+    *out = s->subCmd[k];
+    return k;
+}
+
+uint64_t sub_end(FgSwapchain *s, int k, uint32_t nwait, const VkSemaphore *waits, const VkPipelineStageFlags *stages,
+                 uint32_t nsig, const VkSemaphore *sigs) {
+    if (s->subKind[k])
+        s->f->CmdWriteTimestamp(s->subCmd[k], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, (uint32_t)k * 2 + 1);
+    s->f->EndCommandBuffer(s->subCmd[k]);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = nwait;
+    si.pWaitSemaphores = waits;
+    si.pWaitDstStageMask = stages;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s->subCmd[k];
+    si.signalSemaphoreCount = nsig;
+    si.pSignalSemaphores = sigs;
+    std::lock_guard<std::mutex> lk(s->sub_mu);
+    uint64_t no = ++s->submitted;
+    s->subNo[k] = no;
+    if (!queue_submit(s, si, s->subFence[k])) {
+        LOGE("private submit failed");
+        s->result = VK_ERROR_DEVICE_LOST;
+    }
+    return no;
+}
+
+// Waits until private submission `no` has completed. Safe from any thread: the ring
+// fences are only reset by sub_begin() under sub_mu, so the status is polled under the
+// same lock (never blocking inside vkWaitForFences on a fence another thread may reset,
+// which hangs the Adreno driver).
+void sub_wait(FgSwapchain *s, uint64_t no) {
+    if (!no) return;
+    for (int spin = 0;; spin++) {
+        {
+            std::lock_guard<std::mutex> lk(s->sub_mu);
+            int k = (int)((no - 1) % K);  // submission `no` was recorded at ring index (no-1)%K
+            if (s->subNo[k] != no) return;  // ring reused => long completed
+            VkResult st = s->f->GetFenceStatus(s->dev, s->subFence[k]);
+            if (st != VK_NOT_READY) return;  // signalled (or device lost)
+        }
+        if (spin < 50) sched_yield();
+        else usleep(spin < 200 ? 100 : 500);
+    }
+}
+
+// ------------------------------------------------------------------ setup
+bool setup(FgSwapchain *s) {
+    auto &f = *s->f;
+    DeviceData *dd = s->dd;
+    VkDevice dev = s->dev;
+    const FgConfig &cfg = s->cfg;
+
+    // format support
+    VkFormatProperties fp{};
+    dd->inst->fn.GetPhysicalDeviceFormatProperties(dd->phys, s->fmt, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+        LOGW("fg: format %d not filterable, passthrough", s->fmt);
+        return false;
+    }
+    if (!dd->storage_r8) {
+        LOGW("fg: R8 storage images unsupported");
+        return false;
+    }
+
+    uint32_t n = 0;
+    f.GetSwapchainImagesKHR(dev, s->sc, &n, nullptr);
+    s->scimg.resize(n);
+    f.GetSwapchainImagesKHR(dev, s->sc, &n, s->scimg.data());
+
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.maxLod = 0.0f;
+    if (f.CreateSampler(dev, &sci, nullptr, &s->samp) != VK_SUCCESS) return false;
+
+    // modules + pipelines
+    s->modules[0] = make_module(s, k_luma_comp, sizeof(k_luma_comp));
+    s->modules[1] = make_module(s, k_down_comp, sizeof(k_down_comp));
+    s->modules[2] = make_module(s, k_me_comp, sizeof(k_me_comp));
+    s->modules[3] = make_module(s, k_smooth_comp, sizeof(k_smooth_comp));
+    s->modules[4] = make_module(s, k_pack_comp, sizeof(k_pack_comp));
+    s->modules[5] = make_module(s, k_npudec_comp, sizeof(k_npudec_comp));
+    s->modules[6] = make_module(s, k_fullscreen_vert, sizeof(k_fullscreen_vert));
+    s->modules[7] = make_module(s, k_warp_frag, sizeof(k_warp_frag));
+    if (!make_compute(s, s->pLuma, s->modules[0], "cs", sizeof(PcLuma)) ||
+        !make_compute(s, s->pDown, s->modules[1], "cs", sizeof(PcDown)) ||
+        !make_compute(s, s->pMe, s->modules[2], "ccccsbc", sizeof(PcMe)) ||
+        !make_compute(s, s->pSmooth, s->modules[3], "cs", sizeof(PcSmooth)) ||
+        !make_compute(s, s->pPack, s->modules[4], "ccbcb", sizeof(PcPack)) ||
+        !make_compute(s, s->pDec, s->modules[5], "bsss", sizeof(PcDec)) ||
+        !make_warp(s, s->modules[6], s->modules[7])) {
+        LOGE("fg: pipeline creation failed");
+        return false;
+    }
+
+    // swapchain views/framebuffers/semaphores
+    VkSemaphoreCreateInfo semi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    s->scview.resize(n);
+    s->fb.resize(n);
+    s->presentSem.resize(n);
+    s->renderSem.resize(n);
+    for (uint32_t i = 0; i < n; i++) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = s->scimg[i];
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = s->fmt;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (f.CreateImageView(dev, &vi, nullptr, &s->scview[i]) != VK_SUCCESS) return false;
+        VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fci.renderPass = s->rp;
+        fci.attachmentCount = 1;
+        fci.pAttachments = &s->scview[i];
+        fci.width = s->ext.width;
+        fci.height = s->ext.height;
+        fci.layers = 1;
+        if (f.CreateFramebuffer(dev, &fci, nullptr, &s->fb[i]) != VK_SUCCESS) return false;
+        f.CreateSemaphore(dev, &semi, nullptr, &s->presentSem[i]);
+        f.CreateSemaphore(dev, &semi, nullptr, &s->renderSem[i]);
+    }
+
+    // history + pyramid
+    uint32_t W = s->ext.width, H = s->ext.height;
+    uint32_t w = (W + 1) / 2, h = (H + 1) / 2;
+    s->nlev = 0;
+    while (s->nlev < MAXL && std::min(w, h) >= 12) {
+        s->lw[s->nlev] = w;
+        s->lh[s->nlev] = h;
+        s->gw[s->nlev] = (w + 3) / 4;
+        s->gh[s->nlev] = (h + 3) / 4;
+        s->nlev++;
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
+    }
+    if (s->nlev < 3) {
+        LOGW("fg: swapchain too small (%ux%u)", W, H);
+        return false;
+    }
+    // Final motion grid: the finest level whose block count fits the budget. At 720p this
+    // is L0 (8 px blocks); at 1440x3168 it is L1 (16 px blocks) -- same relative detail,
+    // a quarter of the work.
+    {
+        const uint32_t budget = cfg.quality == FG_Q_PERFORMANCE ? 6000
+                                : cfg.quality == FG_Q_BALANCED  ? 12000
+                                : cfg.quality == FG_Q_QUALITY   ? 20000
+                                                                : 40000;
+        s->jf = 0;
+        while (s->jf + 3 < s->nlev && s->gw[s->jf] * s->gh[s->jf] > budget) s->jf++;
+    }
+    const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    for (int i = 0; i < S; i++) {
+        if (!make_img(s, s->hist[i], W, H, s->fmt, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+            return false;
+        for (int j = 0; j < s->nlev; j++)
+            if (!make_img(s, s->pyr[i][j], s->lw[j], s->lh[j], VK_FORMAT_R8_UNORM, su)) return false;
+        if (!make_img(s, s->flowFinal[i], s->gw[s->jf], s->gh[s->jf], VK_FORMAT_R16G16B16A16_SFLOAT, su))
+            return false;
+    }
+    for (int j = s->jf; j < s->nlev; j++) {
+        if (!make_img(s, s->flowTmp[j], s->gw[j], s->gh[j], VK_FORMAT_R16G16B16A16_SFLOAT, su)) return false;
+        if (!make_img(s, s->flowLvl[j], s->gw[j], s->gh[j], VK_FORMAT_R16G16B16A16_SFLOAT, su)) return false;
+    }
+    if (!make_img(s, s->dummyFlow, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, su) ||
+        !make_img(s, s->dummyMask, 1, 1, VK_FORMAT_R8_UNORM, su))
+        return false;
+    if (!make_buf(s, s->stats, 16 * S, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
+                  false))
+        return false;
+
+    // NPU resources (sized from the model; created only if the NPU is ready now —
+    // otherwise they are created lazily on first availability by the pacer)
+    s->transpose = H > W;
+
+    // descriptor pool
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 256;
+    dpi.poolSizeCount = 3;
+    dpi.pPoolSizes = ps;
+    if (f.CreateDescriptorPool(dev, &dpi, nullptr, &s->dpool) != VK_SUCCESS) return false;
+
+    for (int b = 0; b < S; b++) {
+        int a = (b + S - 1) % S;
+        s->sLuma[b] = alloc_set(s, s->pLuma);
+        write_set(s, s->sLuma[b], {C(s->hist[b]), SI(s->pyr[b][0])});
+        for (int j = 0; j + 1 < s->nlev; j++) {
+            s->sDown[b][j] = alloc_set(s, s->pDown);
+            write_set(s, s->sDown[b][j], {C(s->pyr[b][j]), SI(s->pyr[b][j + 1])});
+        }
+        for (int j = s->jf; j < s->nlev; j++) {
+            const Img &coarse = (j + 1 < s->nlev) ? s->flowLvl[j + 1] : s->dummyFlow;
+            s->sMe[b][j] = alloc_set(s, s->pMe);
+            write_set(s, s->sMe[b][j],
+                      {C(s->pyr[a][j]), C(s->pyr[b][j]), C(coarse), C(s->flowFinal[a]), SI(s->flowTmp[j]),
+                       SB(s->stats), C(s->npuFb.img ? s->npuFb : s->dummyFlow)});
+            s->sSmooth[b][j] = alloc_set(s, s->pSmooth);
+            write_set(s, s->sSmooth[b][j], {C(s->flowTmp[j]), SI(j == s->jf ? s->flowFinal[b] : s->flowLvl[j])});
+        }
+        for (int p = 0; p < 2; p++) {
+            s->sWarp[b][p] = alloc_set(s, s->pWarp);
+            write_set(s, s->sWarp[b][p],
+                      {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->dummyFlow), C(s->dummyMask),
+                       SB(s->stats)});
+        }
+    }
+
+    // command pools and buffers
+    VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpi.queueFamilyIndex = dd->family;
+    if (f.CreateCommandPool(dev, &cpi, nullptr, &s->capPool) != VK_SUCCESS) return false;
+    cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    if (f.CreateCommandPool(dev, &cpi, nullptr, &s->ourPool) != VK_SUCCESS) return false;
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = s->ourPool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = K;
+    if (f.AllocateCommandBuffers(dev, &cai, s->subCmd) != VK_SUCCESS) return false;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    for (int k = 0; k < K; k++) f.CreateFence(dev, &fci, nullptr, &s->subFence[k]);
+    {
+        uint32_t nf = 0;
+        dd->inst->fn.GetPhysicalDeviceQueueFamilyProperties(dd->phys, &nf, nullptr);
+        std::vector<VkQueueFamilyProperties> qf(nf);
+        dd->inst->fn.GetPhysicalDeviceQueueFamilyProperties(dd->phys, &nf, qf.data());
+        if (dd->family < nf && qf[dd->family].timestampValidBits && dd->props.limits.timestampPeriod > 0 &&
+            f.CreateQueryPool && f.GetQueryPoolResults) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = 2 * K;
+            if (f.CreateQueryPool(dev, &qi, nullptr, &s->qpool) != VK_SUCCESS) s->qpool = VK_NULL_HANDLE;
+            s->ts_period_ns = dd->props.limits.timestampPeriod;
+        }
+    }
+    for (int k = 0; k < ACQ; k++) f.CreateSemaphore(dev, &semi, nullptr, &s->acqSem[k]);
+    for (int i = 0; i < S; i++) {
+        f.CreateFence(dev, &fci, nullptr, &s->capFence[i]);
+        f.CreateSemaphore(dev, &semi, nullptr, &s->capSem[i]);
+    }
+
+    // one-time init: everything to GENERAL
+    {
+        VkCommandBuffer cb;
+        int k = sub_begin(s, &cb);
+        auto gen = [&](const Img &im) {
+            if (im.img)
+                img_barrier(s, cb, im.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        };
+        for (int i = 0; i < S; i++) {
+            gen(s->hist[i]);
+            for (int j = 0; j < s->nlev; j++) gen(s->pyr[i][j]);
+            gen(s->flowFinal[i]);
+        }
+        for (int j = 0; j < MAXL; j++) {
+            gen(s->flowTmp[j]);
+            gen(s->flowLvl[j]);
+        }
+        gen(s->dummyFlow);
+        gen(s->dummyMask);
+        f.CmdFillBuffer(cb, s->stats.buf, 0, VK_WHOLE_SIZE, 0);
+        uint64_t no = sub_end(s, k, 0, nullptr, nullptr, 0, nullptr);
+        sub_wait(s, no);
+    }
+
+    // pre-recorded capture command buffers: [image][slot]
+    s->capCmd.resize((size_t)n * S);
+    cai.commandPool = s->capPool;
+    cai.commandBufferCount = n * S;
+    if (f.AllocateCommandBuffers(dev, &cai, s->capCmd.data()) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < n; i++)
+        for (int b = 0; b < S; b++) {
+            VkCommandBuffer cb = s->capCmd[i * S + b];
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            f.BeginCommandBuffer(cb, &bi);
+            img_barrier(s, cb, s->scimg[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT);
+            img_barrier(s, cb, s->hist[b].img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy cp{};
+            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.dstSubresource = cp.srcSubresource;
+            cp.extent = {W, H, 1};
+            f.CmdCopyImage(cb, s->scimg[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->hist[b].img,
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+            img_barrier(s, cb, s->scimg[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            barrier_compute(s, cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            // luma L0
+            f.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pLuma.pipe);
+            f.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pLuma.layout, 0, 1, &s->sLuma[b], 0,
+                                    nullptr);
+            PcLuma pl{(int32_t)s->lw[0], (int32_t)s->lh[0], 1.0f / W, 1.0f / H, s->srgb ? 1 : 0, {0, 0, 0}};
+            f.CmdPushConstants(cb, s->pLuma.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pl), &pl);
+            f.CmdDispatch(cb, groups(s->lw[0], 16), groups(s->lh[0], 8), 1);
+            f.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDown.pipe);
+            for (int j = 0; j + 1 < s->nlev; j++) {
+                barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                f.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDown.layout, 0, 1, &s->sDown[b][j],
+                                        0, nullptr);
+                PcDown pd{(int32_t)s->lw[j + 1], (int32_t)s->lh[j + 1], 1.0f / s->lw[j], 1.0f / s->lh[j]};
+                f.CmdPushConstants(cb, s->pDown.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pd), &pd);
+                f.CmdDispatch(cb, groups(s->lw[j + 1], 16), groups(s->lh[j + 1], 8), 1);
+            }
+            barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            f.EndCommandBuffer(cb);
+        }
+    return true;
+}
+
+// NPU resources are created once the engine is ready (pacer thread).
+bool setup_npu(FgSwapchain *s) {
+    const NpuInfo &ni = s->npu->info();
+    s->tw = ni.w;
+    s->th = ni.h;
+    s->tc = ni.cout;
+    s->tow = ni.ow;
+    s->toh = ni.oh;
+    // flow images live at the OUTPUT tensor resolution, in game orientation
+    uint32_t iw = s->transpose ? (uint32_t)s->toh : (uint32_t)s->tow;
+    uint32_t ih = s->transpose ? (uint32_t)s->tow : (uint32_t)s->toh;
+    const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    for (int p = 0; p < 2; p++) {
+        if (!make_buf(s, s->pack[p], (ni.in_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true) ||
+            !make_buf(s, s->nout[p], (ni.out_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
+                      false) ||
+            !make_buf(s, s->prior[p], (ni.prior_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true,
+                      true) ||
+            !make_img(s, s->npuFlow[p], iw, ih, VK_FORMAT_R16G16B16A16_SFLOAT, su) ||
+            !make_img(s, s->npuMask[p], iw, ih, VK_FORMAT_R8_UNORM, su))
+            return false;
+    }
+    if (!make_img(s, s->npuFb, iw, ih, VK_FORMAT_R16G16B16A16_SFLOAT, su)) return false;
+    VkCommandBuffer cb;
+    int k = sub_begin(s, &cb);
+    for (int p = 0; p < 2; p++) {
+        img_barrier(s, cb, s->npuFlow[p].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        img_barrier(s, cb, s->npuMask[p].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
+    img_barrier(s, cb, s->npuFb.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    uint64_t no = sub_end(s, k, 0, nullptr, nullptr, 0, nullptr);
+    // `no` is the newest private submission and the queue executes in order, so every
+    // command buffer that used the warp sets has finished: they may be rewritten now.
+    sub_wait(s, no);
+    for (int b = 0; b < S; b++) {
+        int a = (b + S - 1) % S;
+        for (int p = 0; p < 2; p++) {
+            s->sPack[b][p] = alloc_set(s, s->pPack);
+            write_set(s, s->sPack[b][p], {C(s->hist[a]), C(s->hist[b]), SB(s->pack[p]), C(s->flowFinal[b]), SB(s->prior[p])});
+            write_set(s, s->sWarp[b][p],
+                      {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->npuFlow[p]), C(s->npuMask[p]),
+                       SB(s->stats)});
+        }
+    }
+    for (int p = 0; p < 2; p++) {
+        s->sDec[p] = alloc_set(s, s->pDec);
+        write_set(s, s->sDec[p], {SB(s->nout[p]), SI(s->npuFlow[p]), SI(s->npuMask[p]), SI(s->npuFb)});
+    }
+    // the GPU search now also samples the NPU feedback image
+    for (int b = 0; b < S; b++) {
+        int a = (b + S - 1) % S;
+        for (int j = s->jf; j < s->nlev; j++) {
+            const Img &coarse = (j + 1 < s->nlev) ? s->flowLvl[j + 1] : s->dummyFlow;
+            write_set(s, s->sMe[b][j],
+                      {C(s->pyr[a][j]), C(s->pyr[b][j]), C(coarse), C(s->flowFinal[a]), SI(s->flowTmp[j]),
+                       SB(s->stats), C(s->npuFb)});
+        }
+    }
+    LOGI("fg: NPU path enabled (%dx%d -> %dx%d%s)", s->tw, s->th, s->tow, s->toh, s->transpose ? ", transposed" : "");
+    return true;
+}
+
+bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero);
+
+// ------------------------------------------------------------------ flow
+void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
+    auto &f = *s->f;
+    const FgConfig &cfg = s->cfg;
+    int sa = a.slot, sb = b.slot;
+    VkCommandBuffer cb;
+    int k = sub_begin(s, &cb, 1);
+    f.CmdFillBuffer(cb, s->stats.buf, (VkDeviceSize)sb * 16, 16, 0);
+    barrier_compute(s, cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    int refine = cfg.quality == FG_Q_PERFORMANCE ? 1 : (cfg.quality == FG_Q_BALANCED ? 2 : 3);
+    // the learned NPU flow covers large/complex motion: the GPU search can be lighter
+    if (cfg.engine == FG_ENGINE_HYBRID && s->npu_on && s->npu && s->npu->trusted() && refine > 1) refine--;
+    if (s->thermal >= 3) refine = 1;
+    const bool temporal = s->finalValid[sa];
+    // NPU feedback is fresh when it describes the pair right before (a, b)
+    const bool npu_fb = s->npuFb.img && s->npu_fb_seq && a.seq >= s->npu_fb_seq && a.seq - s->npu_fb_seq <= 1 &&
+                        s->npu && s->npu->trusted();
+    for (int j = s->nlev - 1; j >= s->jf; j--) {
+        bool coarsest = j == s->nlev - 1;
+        f.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pMe.pipe);
+        f.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pMe.layout, 0, 1, &s->sMe[sb][j], 0, nullptr);
+        PcMe pm{};
+        pm.lw = (int32_t)s->lw[j];
+        pm.lh = (int32_t)s->lh[j];
+        pm.gw = (int32_t)s->gw[j];
+        pm.gh = (int32_t)s->gh[j];
+        pm.cw = coarsest ? 1 : (int32_t)s->gw[j + 1];
+        pm.ch = coarsest ? 1 : (int32_t)s->gh[j + 1];
+        pm.lscale = (float)(2u << j);
+        pm.mode = coarsest ? 0 : 1;
+        // coarsest search must cover fast pans: >= 30% of the frame width per source frame
+        pm.radius = coarsest ? std::clamp((int)ceilf(0.30f * s->ext.width / pm.lscale), 6, 14) : 8;
+        pm.refine = refine;
+        pm.lambda = 0.15f;
+        pm.flags = (temporal ? 1 : 0) | (cfg.quality >= FG_Q_BALANCED ? 2 : 0) | (coarsest ? 4 : 0) |
+                   (npu_fb ? 8 : 0);
+        pm.stats_base = sb * 4;
+        f.CmdPushConstants(cb, s->pMe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pm), &pm);
+        f.CmdDispatch(cb, groups(s->gw[j], 8), groups(s->gh[j], 8), 1);
+        barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        f.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pSmooth.pipe);
+        f.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pSmooth.layout, 0, 1, &s->sSmooth[sb][j], 0,
+                                nullptr);
+        PcSmooth ps{(int32_t)s->gw[j], (int32_t)s->gh[j]};
+        f.CmdPushConstants(cb, s->pSmooth.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ps), &ps);
+        f.CmdDispatch(cb, groups(s->gw[j], 8), groups(s->gh[j], 8), 1);
+        barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
+    // NPU tensor
+    bool npu_job = false;
+    int par = (int)(b.seq & 1);
+    // once the trust check rejected the NPU for this game it is not run at all (power)
+    if (s->npu_on && s->npu && s->npu->ready() && !(s->npu->calibrated() && !s->npu->trusted()) && s->thermal < 3) {
+        std::lock_guard<std::mutex> lk(s->npu_mu);
+        npu_job = !s->npu_busy && !s->npu_job;
+    }
+    // confidence gate: when the GPU search explained the previous pair almost perfectly
+    // there is nothing for the NPU to correct -- skip it (power), but keep every 4th pair
+    // so the feedback loop and the trust statistics stay fresh
+    if (npu_job && s->npu->calibrated() && (b.seq & 3) != 0) {
+        double raw = 0, zero = 0;
+        if (pair_stats(s, a, &raw, &zero) && raw < 0.004 && raw < zero * 0.35) {
+            npu_job = false;
+            s->st.npu_gated++;
+        }
+    }
+    if (npu_job) {
+        f.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPack.pipe);
+        f.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPack.layout, 0, 1, &s->sPack[sb][par], 0,
+                                nullptr);
+        // GPU flow (full-res px, game orientation) -> prior in NPU output px (tensor orientation)
+        float fx = s->transpose ? (float)s->tow / s->ext.height : (float)s->tow / s->ext.width;
+        float fy = s->transpose ? (float)s->toh / s->ext.width : (float)s->toh / s->ext.height;
+        PcPack pp{s->tw, s->th, s->transpose ? 1 : 0, s->srgb ? 1 : 0, 1.0f / s->ext.width, 1.0f / s->ext.height, fx, fy};
+        f.CmdPushConstants(cb, s->pPack.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+        f.CmdDispatch(cb, groups((uint32_t)s->tw, 16), groups((uint32_t)s->th, 8), 1);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        f.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+    }
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    uint64_t no = sub_end(s, k, 1, &s->capSem[sb], &ws, 0, nullptr);
+    s->slotUse[sa] = no;
+    s->slotUse[sb] = no;
+    s->finalValid[sb] = true;
+    b.flow = true;
+    b.flow_sub = no;
+    if (npu_job) {
+        std::lock_guard<std::mutex> lk(s->npu_mu);
+        s->npu_job = true;
+        s->npu_job_seq = b.seq;
+        s->npu_job_sub = no;
+        s->npu_job_par = par;
+        s->npu_cv.notify_one();
+    }
+}
+
+// A captured frame without a predecessor still signalled capSem: wait on it so the
+// binary semaphore is unsignalled before the slot is reused.
+void consume_capture(FgSwapchain *s, Frame &b) {
+    VkCommandBuffer cb;
+    int k = sub_begin(s, &cb);
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    uint64_t no = sub_end(s, k, 1, &s->capSem[b.slot], &ws, 0, nullptr);
+    s->slotUse[b.slot] = no;
+    s->finalValid[b.slot] = false;
+}
+
+void npu_worker(FgSwapchain *s) {
+    pthread_setname_np(pthread_self(), "kfg-npu");
+    setpriority(PRIO_PROCESS, 0, -4);
+    for (;;) {
+        uint64_t seq, sub;
+        int par;
+        {
+            std::unique_lock<std::mutex> lk(s->npu_mu);
+            s->npu_cv.wait(lk, [&] { return s->stop.load() || s->npu_job; });
+            if (s->stop) return;
+            seq = s->npu_job_seq;
+            sub = s->npu_job_sub;
+            par = s->npu_job_par;
+            s->npu_job = false;
+            s->npu_busy = true;
+        }
+        sub_wait(s, sub);
+        sub_wait(s, s->decodeSub[par].load());  // GPU done reading nout[par]
+        Buf &in = s->pack[par];
+        if (!in.coherent) {
+            VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            r.memory = in.mem;
+            r.size = VK_WHOLE_SIZE;
+            s->f->InvalidateMappedMemoryRanges(s->dev, 1, &r);
+        }
+        float ms = 0;
+        if (!s->prior[par].coherent) {
+            VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            r.memory = s->prior[par].mem;
+            r.size = VK_WHOLE_SIZE;
+            s->f->InvalidateMappedMemoryRanges(s->dev, 1, &r);
+        }
+        bool ok = s->npu->run(in.map, s->prior[par].map, s->nout[par].map, &ms);
+        if (ok) {
+            if (!s->npu->calibrated()) s->npu->calibrate((const uint8_t *)in.map, (const uint8_t *)s->nout[par].map);
+            s->npu_done_seq[par] = seq;
+            float prev = s->st.npu_ms.load();
+            s->st.npu_ms = prev == 0 ? ms : prev * 0.9f + ms * 0.1f;
+        }
+        std::lock_guard<std::mutex> lk(s->npu_mu);
+        s->npu_busy = false;
+    }
+}
+
+// True when the motion pass for b has finished and found the pair (practically)
+// identical: generating in-between frames would only burn GPU time and power.
+// Motion-pass statistics of pair (prev, b) once its submission has finished:
+// mean residual after compensation (raw) and without motion (zero). false = not ready.
+bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero) {
+    if (!b.flow_sub || !s->stats.map) return false;
+    {
+        std::lock_guard<std::mutex> lk(s->sub_mu);
+        int k = (int)((b.flow_sub - 1) % K);
+        if (s->subNo[k] == b.flow_sub && s->f->GetFenceStatus(s->dev, s->subFence[k]) != VK_SUCCESS) return false;
+    }
+    if (!s->stats.coherent) {
+        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        r.memory = s->stats.mem;
+        r.size = VK_WHOLE_SIZE;
+        s->f->InvalidateMappedMemoryRanges(s->dev, 1, &r);
+    }
+    const uint32_t *st = (const uint32_t *)s->stats.map + b.slot * 4;
+    uint32_t n = std::max<uint32_t>(st[2], 1);
+    *raw = st[0] / (4096.0 * n);
+    *zero = st[1] / (4096.0 * n);
+    return true;
+}
+
+bool pair_static(FgSwapchain *s, const Frame &b) {
+    double raw = 0, zero = 0;
+    return pair_stats(s, b, &raw, &zero) && zero < 0.0035;  // mean difference without motion
+}
+
+// ------------------------------------------------------------------ present helpers
+VkResult present_image(FgSwapchain *s, uint32_t idx, VkSemaphore wait, int64_t desired) {
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = wait ? 1 : 0;
+    pi.pWaitSemaphores = &wait;
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &s->sc;
+    pi.pImageIndices = &idx;
+    VkPresentTimeGOOGLE pt{s->present_id++, desired > 0 ? (uint64_t)(desired - s->phase_bias) : 0};
+    VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+    pti.swapchainCount = 1;
+    pti.pTimes = &pt;
+    if (s->dd->display_timing && s->cfg.display_timing && desired > 0) pi.pNext = &pti;
+    VkResult r;
+    {
+        std::lock_guard<std::mutex> lk(s->sc_mu);
+        std::unique_lock<std::mutex> ql(s->dd->queue_mu, std::defer_lock);
+        if (s->dd->shared_queue) ql.lock();
+        r = s->f->QueuePresentKHR(s->dd->queue, &pi);
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR || r == VK_ERROR_DEVICE_LOST) s->result = r;
+    else if (r == VK_SUBOPTIMAL_KHR && s->result.load() == VK_SUCCESS) s->result = r;
+    return r;
+}
+
+VkResult present_real(FgSwapchain *s, Frame &fr, int64_t desired) {
+    VkResult r;
+    if (g_kfg_present_observer) g_kfg_present_observer(0, fr.seq, fr.seq, 1.0f, fr.idx, s->present_id);
+    if (fr.slot >= 0) {
+        r = present_image(s, fr.idx, s->presentSem[fr.idx], desired);
+    } else {
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = (uint32_t)fr.waits.size();
+        pi.pWaitSemaphores = fr.waits.data();
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &s->sc;
+        pi.pImageIndices = &fr.idx;
+        std::lock_guard<std::mutex> lk(s->sc_mu);
+        std::unique_lock<std::mutex> ql(s->dd->queue_mu, std::defer_lock);
+        if (s->dd->shared_queue) ql.lock();
+        r = s->f->QueuePresentKHR(s->dd->queue, &pi);
+        if (r < 0) s->result = r;
+        else if (r == VK_SUBOPTIMAL_KHR && s->result.load() == VK_SUCCESS) s->result = r;
+    }
+    fr.presented = true;
+    s->st.real++;
+    return r;
+}
+
+// Draws the frame at time t between real frames a and b and presents it. The target is
+// `canvas` (an application image we still hold: its content already lives in history)
+// or, when none is pending, a freshly acquired image.
+bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desired, Frame *canvas) {
+    auto &f = *s->f;
+    const FgConfig &cfg = s->cfg;
+    uint32_t idx = 0;
+    VkSemaphore acq;
+    if (canvas) {
+        idx = canvas->idx;
+        acq = s->presentSem[idx];  // signalled by the capture of that frame
+    } else {
+        acq = s->acqSem[s->acqNext];
+        VkResult r;
+        {
+            std::lock_guard<std::mutex> lk(s->sc_mu);
+            r = f.AcquireNextImageKHR(s->dev, s->sc, KFG_ACQUIRE_SLICE_NS, acq, VK_NULL_HANDLE, &idx);
+        }
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) {
+            s->st.dropped++;
+            return false;
+        }
+        if (r < 0) {
+            s->result = r;
+            return false;
+        }
+        s->acqNext = (s->acqNext + 1) % ACQ;
+    }
+
+    VkCommandBuffer cb;
+    int k = sub_begin(s, &cb, 2);
+    int par = (int)(b.seq & 1);
+    bool npu_valid = false;
+    bool decoded_now = false;
+    if (s->npu_on && s->npu && s->npu->calibrated() && s->npu->trusted() && cfg.engine != FG_ENGINE_GPU &&
+        s->npu_done_seq[par].load() == b.seq) {
+        npu_valid = true;
+        if (s->npu_decoded_seq[par] != b.seq) {
+            NpuLayout L = s->npu->layout();
+            const NpuInfo &ni = s->npu->info();
+            PcDec pd{};
+            pd.tw = s->tow;
+            pd.th = s->toh;
+            pd.channels = s->tc;
+            pd.transpose = s->transpose ? 1 : 0;
+            pd.qscale = ni.out_scale;
+            pd.qoffset = ni.out_offset;
+            // tensor px -> full px, in game orientation
+            pd.fx = s->transpose ? (float)s->ext.width / s->toh : (float)s->ext.width / s->tow;
+            pd.fy = s->transpose ? (float)s->ext.height / s->tow : (float)s->ext.height / s->toh;
+            for (int i = 0; i < 4; i++) {
+                pd.ch[i] = L.ch[i];
+                pd.sgn[i] = L.sgn[i];
+            }
+            pd.kind = L.kind;
+            pd.mask_ch = L.mask_ch;
+            pd.mask_pol = L.mask_pol;
+            pd.bias = L.bias;
+            // previous frames may still sample npuFlow[par] / the search npuFb (write-after-read)
+            barrier_compute(s, cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            f.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDec.pipe);
+            f.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDec.layout, 0, 1, &s->sDec[par], 0,
+                                    nullptr);
+            f.CmdPushConstants(cb, s->pDec.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pd), &pd);
+            f.CmdDispatch(cb, groups((uint32_t)s->tow, 16), groups((uint32_t)s->toh, 8), 1);
+            s->npu_decoded_seq[par] = b.seq;
+            s->npu_fb_seq = b.seq;
+            decoded_now = true;
+            s->st.npu_used++;
+        }
+    } else if (s->npu_on && s->npu && s->npu->trusted()) {
+        s->st.npu_late++;
+    }
+    barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+    VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rbi.renderPass = s->rp;
+    rbi.framebuffer = s->fb[idx];
+    rbi.renderArea = {{0, 0}, s->ext};
+    f.CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0, 0, (float)s->ext.width, (float)s->ext.height, 0, 1};
+    VkRect2D sc{{0, 0}, s->ext};
+    f.CmdSetViewport(cb, 0, 1, &vp);
+    f.CmdSetScissor(cb, 0, 1, &sc);
+    f.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pWarp.pipe);
+    f.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pWarp.layout, 0, 1, &s->sWarp[b.slot][par], 0,
+                            nullptr);
+    PcWarp pw{};
+    pw.isx = 1.0f / s->ext.width;
+    pw.isy = 1.0f / s->ext.height;
+    pw.t = t;
+    int flags = 0;
+    bool gpu = !(cfg.engine == FG_ENGINE_NPU && npu_valid);
+    if (gpu) flags |= 1;
+    if (npu_valid) flags |= 2;
+    if (cfg.hud_protect) flags |= 4;
+    if (cfg.scene_cut) flags |= 8;
+    if (cfg.quality >= FG_Q_BALANCED && s->thermal < 3) flags |= 16;
+    if (cfg.quality >= FG_Q_QUALITY && s->thermal < 2) flags |= 32;
+    if (cfg.quality >= FG_Q_ULTRA && s->thermal < 2) flags |= 64;
+    if (cfg.hdr && s->hdr_on == 1) flags |= 128;
+    if (s->srgb) flags |= 256;
+    pw.flags = flags;
+    pw.gw = (int32_t)s->gw[s->jf];
+    pw.gh = (int32_t)s->gh[s->jf];
+    pw.stats_base = b.slot * 4;
+    pw.occl = cfg.quality >= FG_Q_QUALITY ? 3.0f : 2.0f;
+    f.CmdPushConstants(cb, s->pWarp.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pw), &pw);
+    f.CmdDraw(cb, 3, 1, 0, 0);
+    f.CmdEndRenderPass(cb);
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    uint64_t no = sub_end(s, k, 1, &acq, &ws, 1, &s->renderSem[idx]);
+    if (canvas) canvas->presented = true;  // the application image is released by this present
+    s->slotUse[a.slot] = std::max(s->slotUse[a.slot].load(), no);
+    s->slotUse[b.slot] = std::max(s->slotUse[b.slot].load(), no);
+    if (decoded_now) s->decodeSub[par] = no;
+    if (g_kfg_present_observer) g_kfg_present_observer(t >= 0.9999f ? 0 : 1, t >= 0.9999f ? b.seq : a.seq, b.seq, t, idx, s->present_id);
+    present_image(s, idx, s->renderSem[idx], desired);
+    // one display frame: it shows real content (t = 1) or a generated one, never both
+    if (t >= 0.9999f) s->st.real++;
+    else s->st.gen++;
+    return true;
+}
+
+// ------------------------------------------------------------------ stats / ADPF
+void write_stats(FgSwapchain *s, int64_t now) {
+    if (!s->cfg.stats || s->stats_path.empty()) return;
+    if (now - s->stats_t < 500000000LL) return;
+    double dt = (now - s->stats_t) / 1e9;
+    uint32_t real = s->st.real.load(), gen = s->st.gen.load();
+    float out_fps = (float)((real - s->stats_real + gen - s->stats_gen) / dt);
+    s->st.out_fps = out_fps;
+    s->stats_real = real;
+    s->stats_gen = gen;
+    s->stats_t = now;
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf),
+                     "state=%d\nsrc_fps=%.1f\nout_fps=%.1f\nreal=%u\ngen=%u\ndropped=%u\nstarved=%u\nnpu=%s\n"
+                     "npu_ms=%.2f\nnpu_used=%u\nnpu_late=%u\nengine=%d\nmode=%d\nsize=%ux%u\nrefresh=%.1f\n"
+                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\n",
+                     s->st.state.load(), s->st.src_fps.load(), out_fps, real, gen, s->st.dropped.load(),
+                     s->st.starved.load(),
+                     !s->npu_on                                    ? "off"
+                     : !s->npu || s->npu->failed()                 ? "failed"
+                     : !s->npu->ready()                            ? "loading"
+                     : !s->npu->calibrated()                       ? "calibrating"
+                     : s->npu->trusted()                           ? "active"
+                                                                   : "untrusted",
+                     s->st.npu_ms.load(), s->st.npu_used.load(), s->st.npu_late.load(), s->cfg.engine, s->cfg.mode,
+                     s->ext.width, s->ext.height, s->refresh ? 1e9 / s->refresh : 0.0,
+                     s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load());
+    std::string tmp = s->stats_path + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        if (write(fd, buf, (size_t)n) == n) rename(tmp.c_str(), s->stats_path.c_str());
+        close(fd);
+    }
+}
+
+typedef void *(*PFN_getManager)();
+typedef void *(*PFN_createSession)(void *, const int32_t *, size_t, int64_t);
+typedef int (*PFN_updateTarget)(void *, int64_t);
+typedef int (*PFN_report)(void *, int64_t);
+PFN_getManager p_getManager;
+PFN_createSession p_createSession;
+PFN_updateTarget p_updateTarget;
+PFN_report p_report;
+
+void adpf_init(FgSwapchain *s, int64_t target) {
+    void *h = dlopen("libandroid.so", RTLD_NOW);
+    if (!h) return;
+    p_getManager = (PFN_getManager)dlsym(h, "APerformanceHint_getManager");
+    p_createSession = (PFN_createSession)dlsym(h, "APerformanceHint_createSession");
+    p_updateTarget = (PFN_updateTarget)dlsym(h, "APerformanceHint_updateTargetWorkDuration");
+    p_report = (PFN_report)dlsym(h, "APerformanceHint_reportActualWorkDuration");
+    if (!p_getManager || !p_createSession) return;
+    void *m = p_getManager();
+    if (!m) return;
+    int32_t tid = gettid();
+    s->hint = p_createSession(m, &tid, 1, target);
+}
+
+// ------------------------------------------------------------------ pacer
+// Ask the compositor for the output rate. ALWAYS change strategy: switch the panel even
+// when that is not seamless (otherwise LTPO / idle policies may keep it at 60 Hz).
+// HDR mode: the output pass encodes HLG (BT.2020) and the window is tagged with that
+// dataspace, so the panel switches to HDR and its headroom lights up the highlights.
+void hdr_set(FgSwapchain *s, bool on) {
+    if (!s->win || (int)on == s->hdr_on) return;
+    typedef int32_t (*PFN_setDs)(ANativeWindow *, int32_t);
+    typedef int32_t (*PFN_getDs)(ANativeWindow *);
+    static auto setDs = (PFN_setDs)dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace");
+    static auto getDs = (PFN_getDs)dlsym(RTLD_DEFAULT, "ANativeWindow_getBuffersDataSpace");
+    if (!setDs) return;
+    if (s->ds_orig < 0) s->ds_orig = getDs ? std::max(getDs(s->win), 0) : 0;
+    const int32_t BT2020_HLG = (6 << 16) | (8 << 22) | (1 << 27);  // STANDARD_BT2020 | TRANSFER_HLG | RANGE_FULL
+    int32_t r = setDs(s->win, on ? BT2020_HLG : s->ds_orig);
+    LOGI("fg: HDR output %s (dataspace 0x%x, rc %d)", on ? "on" : "off", on ? BT2020_HLG : s->ds_orig, r);
+    s->hdr_on = on ? 1 : 0;
+}
+
+void vote_frame_rate(FgSwapchain *s) {
+    if (!s->win || !s->cfg.frame_rate_vote) return;
+    float rate = s->cfg.mode == FG_MODE_TARGET ? (float)s->cfg.target_fps : 0.0f;
+    if (s->cfg.mode == FG_MODE_AUTO || s->cfg.mode == FG_MODE_MULTIPLIER) rate = 0.0f;  // panel max
+    if (rate <= 0) return;
+    typedef int32_t (*PFN_withStrategy)(ANativeWindow *, float, int8_t, int8_t);
+    typedef int32_t (*PFN_setFrameRate)(ANativeWindow *, float, int8_t);
+    static auto withStrategy = (PFN_withStrategy)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRateWithChangeStrategy");
+    static auto setFR = (PFN_setFrameRate)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
+    if (withStrategy) withStrategy(s->win, rate, 1 /* FIXED_SOURCE */, 1 /* ALWAYS */);
+    else if (setFR) setFR(s->win, rate, 1);
+}
+
+// The panel rate can change at any time (LTPO, a loading screen at 60 Hz, our own vote
+// taking effect): re-read it instead of trusting the value seen at swapchain creation.
+void refresh_update(FgSwapchain *s) {
+    if (!s->dd->display_timing || !s->f->GetRefreshCycleDurationGOOGLE) return;
+    VkRefreshCycleDurationGOOGLE rc{};
+    VkResult r;
+    {
+        std::lock_guard<std::mutex> lk(s->sc_mu);
+        r = s->f->GetRefreshCycleDurationGOOGLE(s->dev, s->sc, &rc);
+    }
+    if (r == VK_SUCCESS && rc.refreshDuration > 2000000 && (int64_t)rc.refreshDuration != s->refresh) {
+        LOGI("fg: display refresh %.1f -> %.1f Hz", s->refresh ? 1e9 / s->refresh : 0.0, 1e9 / rc.refreshDuration);
+        s->refresh = (int64_t)rc.refreshDuration;
+    }
+}
+
+// Thermal adaptation (AThermal, API 30): back off before the SoC throttles the game.
+//   0-1 normal   2 (MODERATE) NPU efficient profile   >=3 (SEVERE) NPU off, light GPU
+int thermal_status() {
+    typedef void *(*PFN_acq)();
+    typedef int (*PFN_get)(void *);
+    static PFN_acq acq = (PFN_acq)dlsym(RTLD_DEFAULT, "AThermal_acquireManager");
+    static PFN_get get = (PFN_get)dlsym(RTLD_DEFAULT, "AThermal_getCurrentThermalStatus");
+    static void *mgr = acq ? acq() : nullptr;
+    return (mgr && get) ? get(mgr) : 0;
+}
+
+void thermal_update(FgSwapchain *s) {
+    int t = thermal_status();
+    if (t == s->thermal) return;
+    LOGI("fg: thermal status %d -> %d", s->thermal, t);
+    s->thermal = t;
+    if (s->npu && s->npu->ready()) s->npu->set_perf(t >= 2 ? FG_NPU_EFFICIENT : s->cfg.npu_perf);
+}
+
+// How long before its display time a frame is rendered and queued. With explicit
+// presentation times the compositor holds it until then, so rendering one vsync ahead
+// absorbs GPU contention with the game's own (much heavier) frames; without them the
+// frame is shown at the next vsync, so it is submitted just in time.
+int64_t submit_lead(FgSwapchain *s) {
+    if (s->dd->display_timing && s->cfg.display_timing && s->refresh)
+        return std::clamp<int64_t>(s->refresh, 4000000, 12000000);
+    return 1500000;
+}
+
+int64_t output_period(FgSwapchain *s) {
+    const FgConfig &c = s->cfg;
+    int64_t O;
+    if (c.mode == FG_MODE_AUTO) O = s->refresh ? s->refresh : 1000000000LL / std::max(c.target_fps, 30);
+    else if (c.mode == FG_MODE_MULTIPLIER) O = s->D > 0 ? s->D / std::max(c.multiplier, 2) : 1000000000LL / 120;
+    else O = 1000000000LL / std::max(c.target_fps, 30);
+    if (s->refresh) {
+        // only integer multiples of the refresh period are displayed evenly: pick the
+        // closest one (ties -> the faster rate), e.g. 90 fps on a 120 Hz panel -> 120
+        if (O < s->refresh) O = s->refresh;
+        double m = (double)O / s->refresh;
+        double r = std::max(1.0, floor(m + 0.5 - 1e-9));
+        O = (int64_t)(r * s->refresh);
+    }
+    if (s->D > 0) {
+        int64_t minO = s->D / (c.max_gen + 1);
+        if (O < minO) O = minO;
+    }
+    return O;
+}
+
+void ingest(FgSwapchain *s, Frame &fr) {
+    if (s->last_t_app) {
+        int64_t dt = fr.t_app - s->last_t_app;
+        if (dt > 250000000LL) {
+            // long stall (loading screen etc.): restart the timeline
+            s->D = 0;
+            s->last_t_s = 0;
+        } else if (dt > 500000) {
+            if (!s->D) s->D = dt;
+            else s->D = s->D + (std::min(dt, s->D * 2) - s->D) * 15 / 100;
+        }
+    }
+    s->last_t_app = fr.t_app;
+    if (!s->last_t_s || !s->D) {
+        fr.t_s = fr.t_app;
+    } else {
+        int64_t pred = s->last_t_s + s->D;
+        // games sample their simulation clock once per frame, so the present time tracks
+        // the content time closely: follow it, only damping CPU timing noise
+        static const int gain = [] {
+            const char *e = getenv("KAMIFG_TS_GAIN");  // percent, test/tuning only
+            return e ? atoi(e) : 70;
+        }();
+        int64_t ts = pred + (fr.t_app - pred) * gain / 100;
+        ts = std::max(ts, fr.t_app - s->D / 2);
+        ts = std::min<int64_t>(ts, fr.t_app + 2000000LL);
+        ts = std::max(ts, s->last_t_s + s->D / 4);
+        fr.t_s = ts;
+    }
+    s->last_t_s = fr.t_s;
+    if (s->D) s->st.src_fps = (float)(1e9 / (double)s->D);
+}
+
+void pacer_main(FgSwapchain *s) {
+    pthread_setname_np(pthread_self(), "kfg-pacer");
+    setpriority(PRIO_PROCESS, 0, -10);
+    const FgConfig &cfg = s->cfg;
+    int64_t T = 0;  // next output tick
+    int64_t O = 1000000000LL / 120;
+    int phase_n = 0;
+    adpf_init(s, O);
+    s->stats_t = now_ns();
+
+    while (!s->stop) {
+        // ---- wait for input or the next tick
+        {
+            std::unique_lock<std::mutex> lk(s->in_mu);
+            if (s->fg_mode && T) {
+                int64_t wake = T - submit_lead(s);
+                while (!s->stop && s->incoming.empty() && now_ns() < wake) {
+                    int64_t rem = wake - now_ns();
+                    s->in_cv.wait_for(lk, std::chrono::nanoseconds(std::max<int64_t>(rem, 0)));
+                }
+            } else {
+                s->in_cv.wait_for(lk, std::chrono::milliseconds(50),
+                                  [&] { return s->stop.load() || !s->incoming.empty(); });
+            }
+            while (!s->incoming.empty()) {
+                s->frames.push_back(std::move(s->incoming.front()));
+                s->incoming.pop_front();
+                Frame &fr = s->frames.back();
+                ingest(s, fr);
+                // flow for (previous captured, this)
+                if (fr.slot >= 0) {
+                    lk.unlock();
+                    Frame *pv = s->frames.size() >= 2 ? &s->frames[s->frames.size() - 2] : nullptr;
+                    if (pv && pv->slot >= 0 && pv->seq + 1 == fr.seq) submit_flow(s, *pv, fr);
+                    else consume_capture(s, fr);
+                    lk.lock();
+                }
+            }
+        }
+        if (s->stop) break;
+        s->oldest_needed = s->frames.empty() ? 0 : s->frames.front().seq;
+        int64_t now = now_ns();
+        int64_t t0 = now;
+
+        // lazy NPU resource creation
+        if (s->npu_on && s->npu && s->npu->ready() && !s->pack[0].buf) {
+            if (!setup_npu(s)) {
+                LOGW("fg: NPU resources failed, GPU only");
+                s->npu_on = false;
+            }
+        }
+        if (s->npu_on && s->npu && s->npu->failed()) s->npu_on = false;
+
+        // ---- display rate: re-read twice a second, re-vote when generation starts
+        if (now - s->refresh_t > 500000000LL) {
+            s->refresh_t = now;
+            refresh_update(s);
+            if ((s->refresh_t / 500000000LL) % 4 == 0) thermal_update(s);
+        }
+
+        // ---- mode decision (hysteresis)
+        O = output_period(s);
+        double src = s->D ? 1e9 / s->D : 0;
+        double out = 1e9 / O;
+        bool want;
+        if (s->result.load() < 0 || !s->D || now - s->last_t_app > 250000000LL) want = false;
+        else if (cfg.min_source_fps && src < cfg.min_source_fps) want = false;
+        else if (cfg.passthrough_above) want = s->fg_mode ? src < out * 0.97 : src < out * 0.9;
+        else want = src < out * 0.995;
+        if (cfg.mode == FG_MODE_MULTIPLIER && s->D && now - s->last_t_app <= 250000000LL) want = s->result.load() >= 0;
+        // HDR: every frame must pass the converting output pass (no SDR/HDR flips)
+        if (cfg.hdr && s->result.load() >= 0 && s->D && now - s->last_t_app <= 250000000LL) want = true;
+        s->capture_on = want || s->fg_mode;
+        if (want != s->fg_mode) {
+            s->fg_mode = want;
+            T = 0;
+            LOGI("fg: %s (src %.1f fps -> out %.1f fps)", want ? "generating" : "passthrough", src, out);
+            if (want) vote_frame_rate(s);
+            if (cfg.hdr) hdr_set(s, want);
+        }
+        s->st.state = s->fg_mode ? 2 : 1;
+
+        if (!s->fg_mode) {
+            // passthrough: present everything immediately, keep only the last frame
+            for (Frame &fr : s->frames)
+                if (!fr.presented) present_real(s, fr, 0);
+            while (s->frames.size() > 1) s->frames.pop_front();
+            s->oldest_needed = s->frames.empty() ? 0 : s->frames.front().seq;
+            write_stats(s, now);
+            continue;
+        }
+
+        // ---- generation tick
+        if (!T) T = now + submit_lead(s) + O / 2;
+        const int64_t lead = submit_lead(s);
+        if (now < T - lead) continue;  // woke up for new input; tick not due yet
+        // tau must not pass a frame before it has been captured, and the frame for tick T
+        // is rendered `lead` ahead of T
+        int64_t L = s->D + cfg.latency_margin_us * 1000LL + s->extra_margin + lead + 500000LL;
+        int64_t tau = T - L;
+
+        // Every tick shows the content at time tau, whatever the source cadence. Real
+        // frames are not shown "as is" at the tick after they arrive (that would display
+        // stale content and judder whenever src/target is not an integer ratio); their
+        // pixels come from the history copy (t == 1 reproduces b exactly) and the
+        // application images serve as canvases, which releases them in order.
+        for (Frame &fr : s->frames)
+            if (!fr.presented && fr.slot < 0) present_real(s, fr, T);  // uncaptured: as is
+        size_t ib = 0;
+        while (ib < s->frames.size() && s->frames[ib].t_s <= tau) ib++;
+        uint64_t newest = s->frames.empty() ? 0 : s->frames.back().seq;
+        Frame *a = ib > 0 ? &s->frames[ib - 1] : nullptr;
+        Frame *b = ib < s->frames.size() ? &s->frames[ib] : nullptr;
+        if (a && !b && ib >= 2) {
+            // tau passed the newest frame: the next one is late. Show the newest real
+            // content once (t = 1 of the last pair), then hold and widen the margin.
+            Frame *p = &s->frames[ib - 2];
+            if (!a->shown && p->slot >= 0 && a->slot >= 0 && a->flow && p->seq + 1 == a->seq) {
+                b = a;
+                a = p;
+            } else {
+                s->st.starved++;
+                s->stable_ticks = 0;
+                if (s->extra_margin < 8000000) s->extra_margin += 500000;
+                a = b = nullptr;
+            }
+        }
+        if (a && b && a->slot >= 0 && b->slot >= 0 && b->flow && a->seq + 1 == b->seq && b->t_s > a->t_s &&
+            newest - a->seq <= (uint64_t)(S - 2)) {
+            float alpha = (float)std::clamp((double)(tau - a->t_s) / (double)(b->t_s - a->t_s), 0.0, 1.0);
+            bool older_pending = false;  // keep presentation order: canvases go first
+            for (Frame &fr : s->frames) {
+                if (&fr == b) break;
+                if (!fr.presented) older_pending = true;
+            }
+            if (!older_pending && !cfg.hdr && pair_static(s, *b)) {
+                // nothing moves: show the real frame when its time comes, render nothing between
+                if (alpha >= 0.97f && !b->presented) {
+                    present_real(s, *b, T);
+                    b->shown = true;
+                }
+                s->st.static_skips++;
+                goto tick_done;
+            }
+            Frame *canvas = nullptr;
+            for (Frame &fr : s->frames)
+                if (!fr.presented && fr.slot >= 0) {
+                    canvas = &fr;
+                    break;
+                }
+            if (render_generated(s, *a, *b, alpha, T, canvas) && alpha >= 0.9999f) b->shown = true;
+            if (s->stable_ticks++ > 240 && s->extra_margin > 0) {
+                s->extra_margin -= 250000;
+                s->stable_ticks = 0;
+            }
+        }
+    tick_done:
+        // drop history older than 'a' once its image is released
+        while (s->frames.size() > 2 && s->frames[0].presented && s->frames[1].t_s <= tau) s->frames.pop_front();
+        s->oldest_needed = s->frames.empty() ? 0 : s->frames.front().seq;
+
+        // ---- phase correction from presentation feedback
+        if (s->dd->display_timing && cfg.display_timing && s->f->GetPastPresentationTimingGOOGLE &&
+            ++phase_n >= 4) {  // the loader keeps only ~10 timing records: drain often
+            phase_n = 0;
+            VkPastPresentationTimingGOOGLE pt[64];
+            uint32_t cnt = 64;
+            std::lock_guard<std::mutex> lk(s->sc_mu);
+            if (s->f->GetPastPresentationTimingGOOGLE(s->dev, s->sc, &cnt, pt) >= 0 && g_kfg_timing_observer)
+                for (uint32_t i = 0; i < cnt; i++)
+                    g_kfg_timing_observer(pt[i].presentID, pt[i].desiredPresentTime, pt[i].actualPresentTime);
+            if (cnt > 4 && s->refresh) {
+                int64_t sum = 0;
+                for (uint32_t i = 0; i < cnt; i++)
+                    sum += (int64_t)pt[i].actualPresentTime - ((int64_t)pt[i].desiredPresentTime + s->phase_bias);
+                int64_t late = sum / cnt;  // how much later than our tick frames appear
+                int64_t err = late - s->refresh / 4;
+                s->phase_bias += err / 4;
+                s->phase_bias = std::clamp<int64_t>(s->phase_bias, -s->refresh, s->refresh);
+            }
+        }
+
+        if (s->hint && p_report) {
+            p_report(s->hint, std::max<int64_t>(now_ns() - t0, 100000));
+            if (p_updateTarget) p_updateTarget(s->hint, O);
+        }
+        T += O;
+        int64_t n2 = now_ns();
+        if (n2 > T) T = n2 + std::max<int64_t>(submit_lead(s), O / 4);  // fell behind: resync instead of bursting
+        write_stats(s, n2);
+    }
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ public API
+void fg_adjust_swapchain_info(DeviceData *dd, VkSwapchainCreateInfoKHR *ci) {
+    VkSurfaceCapabilitiesKHR caps{};
+    if (dd->inst->fn.GetPhysicalDeviceSurfaceCapabilitiesKHR &&
+        dd->inst->fn.GetPhysicalDeviceSurfaceCapabilitiesKHR(dd->phys, ci->surface, &caps) == VK_SUCCESS) {
+        if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ci->imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ci->imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        uint32_t want = ci->minImageCount + (uint32_t)g_cfg.extra_images;
+        if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
+        if (want > ci->minImageCount) ci->minImageCount = want;
+    } else {
+        ci->imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    if (g_cfg.force_fifo) ci->presentMode = VK_PRESENT_MODE_FIFO_KHR;
+}
+
+FgSwapchain *fg_swapchain_create(DeviceData *dd, VkSwapchainKHR sc, const VkSwapchainCreateInfoKHR *ci,
+                                 ANativeWindow *win) {
+    auto *s = new FgSwapchain();
+    s->dd = dd;
+    s->f = &dd->fn;
+    s->dev = dd->device;
+    s->sc = sc;
+    s->fmt = ci->imageFormat;
+    s->ext = ci->imageExtent;
+    s->win = win;
+    s->srgb = is_srgb(ci->imageFormat);
+    s->cfg = g_cfg;
+    if (!(ci->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || ci->imageArrayLayers != 1 ||
+        (ci->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) {
+        LOGW("fg: swapchain without TRANSFER_SRC, passthrough");
+        delete s;
+        return nullptr;
+    }
+    if (!setup(s)) {
+        fg_swapchain_destroy(s);
+        return nullptr;
+    }
+    if (dd->fn.GetRefreshCycleDurationGOOGLE && dd->display_timing) {
+        VkRefreshCycleDurationGOOGLE rc{};
+        if (dd->fn.GetRefreshCycleDurationGOOGLE(dd->device, sc, &rc) == VK_SUCCESS) s->refresh = (int64_t)rc.refreshDuration;
+    }
+    vote_frame_rate(s);
+    if (s->cfg.data_dir[0]) s->stats_path = std::string(s->cfg.data_dir) + "/cache/kamifg_stats";
+    s->npu_on = s->cfg.engine != FG_ENGINE_GPU;
+    if (s->npu_on) {
+        // only the 576x256 flow network was verified on the HTP to produce usable motion
+        // (test/npu/sceneval.c); the larger variants output near-zero flow for this input
+        int model = 1;
+        std::string cache = s->cfg.data_dir[0] ? std::string(s->cfg.data_dir) + "/cache" : std::string();
+        s->npu = NpuFlow::get(model, s->cfg.npu_perf, cache.c_str());
+        s->npu_thread = std::thread(npu_worker, s);
+    }
+    s->ok = true;
+    s->pacer = std::thread(pacer_main, s);
+    LOGI("fg: swapchain %ux%u fmt=%d images=%zu levels=%d final=L%d refresh=%.1fHz engine=%d mode=%d target=%d",
+         s->ext.width, s->ext.height, s->fmt, s->scimg.size(), s->nlev, s->jf, s->refresh ? 1e9 / s->refresh : 0.0,
+         s->cfg.engine, s->cfg.mode, s->cfg.target_fps);
+    return s;
+}
+
+void fg_swapchain_destroy(FgSwapchain *s) {
+    if (!s) return;
+    s->stop = true;
+    s->in_cv.notify_all();
+    s->npu_cv.notify_all();
+    if (s->pacer.joinable()) s->pacer.join();
+    if (s->npu_thread.joinable()) s->npu_thread.join();
+    auto &f = *s->f;
+    VkDevice dev = s->dev;
+    {
+        std::unique_lock<std::mutex> ql(s->dd->queue_mu, std::defer_lock);
+        if (s->dd->shared_queue) ql.lock();
+        if (s->dd->queue) f.QueueWaitIdle(s->dd->queue);
+    }
+    for (int i = 0; i < S; i++)
+        if (s->capPending[i]) f.WaitForFences(dev, 1, &s->capFence[i], VK_TRUE, 1000000000ull);
+    for (int k = 0; k < K; k++)
+        if (s->subFence[k]) {
+            if (s->subNo[k]) f.WaitForFences(dev, 1, &s->subFence[k], VK_TRUE, 1000000000ull);
+            f.DestroyFence(dev, s->subFence[k], nullptr);
+        }
+    for (int i = 0; i < S; i++) {
+        if (s->capFence[i]) f.DestroyFence(dev, s->capFence[i], nullptr);
+        if (s->capSem[i]) f.DestroySemaphore(dev, s->capSem[i], nullptr);
+        free_img(s, s->hist[i]);
+        for (int j = 0; j < MAXL; j++) free_img(s, s->pyr[i][j]);
+        free_img(s, s->flowFinal[i]);
+    }
+    for (int j = 0; j < MAXL; j++) {
+        free_img(s, s->flowTmp[j]);
+        free_img(s, s->flowLvl[j]);
+    }
+    free_img(s, s->dummyFlow);
+    free_img(s, s->dummyMask);
+    free_buf(s, s->stats);
+    for (int p = 0; p < 2; p++) {
+        free_buf(s, s->pack[p]);
+        free_buf(s, s->nout[p]);
+        free_buf(s, s->prior[p]);
+        free_img(s, s->npuFlow[p]);
+        if (p == 0) free_img(s, s->npuFb);
+        free_img(s, s->npuMask[p]);
+    }
+    for (int k = 0; k < ACQ; k++)
+        if (s->acqSem[k]) f.DestroySemaphore(dev, s->acqSem[k], nullptr);
+    for (VkSemaphore x : s->presentSem) f.DestroySemaphore(dev, x, nullptr);
+    for (VkSemaphore x : s->renderSem) f.DestroySemaphore(dev, x, nullptr);
+    for (VkFramebuffer x : s->fb)
+        if (x) f.DestroyFramebuffer(dev, x, nullptr);
+    for (VkImageView x : s->scview)
+        if (x) f.DestroyImageView(dev, x, nullptr);
+    if (s->capPool) f.DestroyCommandPool(dev, s->capPool, nullptr);
+    if (s->ourPool) f.DestroyCommandPool(dev, s->ourPool, nullptr);
+    if (s->dpool) f.DestroyDescriptorPool(dev, s->dpool, nullptr);
+    Pipe *pipes[] = {&s->pLuma, &s->pDown, &s->pMe, &s->pSmooth, &s->pPack, &s->pDec, &s->pWarp};
+    for (Pipe *p : pipes) {
+        if (p->pipe) f.DestroyPipeline(dev, p->pipe, nullptr);
+        if (p->layout) f.DestroyPipelineLayout(dev, p->layout, nullptr);
+        if (p->dsl) f.DestroyDescriptorSetLayout(dev, p->dsl, nullptr);
+    }
+    if (s->rp) f.DestroyRenderPass(dev, s->rp, nullptr);
+    for (VkShaderModule m : s->modules)
+        if (m) f.DestroyShaderModule(dev, m, nullptr);
+    if (s->samp) f.DestroySampler(dev, s->samp, nullptr);
+    if (s->qpool) f.DestroyQueryPool(dev, s->qpool, nullptr);
+    if (s->hint) {
+        typedef void (*PFN_close)(void *);
+        static auto closeS = (PFN_close)dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession");
+        if (closeS) closeS(s->hint);
+    }
+    delete s;
+}
+
+std::mutex &fg_swapchain_lock(FgSwapchain *s) { return s->sc_mu; }
+
+void fg_swapchain_debug_dump(FgSwapchain *s) {
+    if (!s) return;
+    auto &f = *s->f;
+    LOGE("dump: fg_mode=%d capture_on=%d result=%d submitted=%llu D=%.2fms extra=%.2fms", s->fg_mode,
+         s->capture_on.load(), s->result.load(), (unsigned long long)s->submitted, s->D / 1e6, s->extra_margin / 1e6);
+    for (int k = 0; k < K; k++)
+        LOGE("dump: sub[%d] no=%llu kind=%d fence=%d", k, (unsigned long long)s->subNo[k], s->subKind[k],
+             f.GetFenceStatus(s->dev, s->subFence[k]));
+    for (int i = 0; i < S; i++)
+        LOGE("dump: slot %d capPending=%d capFence=%d slotUse=%llu", i, s->capPending[i],
+             f.GetFenceStatus(s->dev, s->capFence[i]), (unsigned long long)s->slotUse[i].load());
+    std::lock_guard<std::mutex> lk(s->in_mu);
+    LOGE("dump: incoming=%zu frames=%zu", s->incoming.size(), s->frames.size());
+    for (const Frame &fr : s->frames)
+        LOGE("dump:   seq=%llu idx=%u slot=%d presented=%d shown=%d flow=%d waits=%zu t_s=%.2f", (unsigned long long)fr.seq,
+             fr.idx, fr.slot, fr.presented, fr.shown, fr.flow, fr.waits.size(), fr.t_s / 1e6);
+}
+bool fg_swapchain_active(FgSwapchain *s) { return s && s->ok; }
+
+VkResult fg_swapchain_present(FgSwapchain *s, VkQueue app_queue, uint32_t family, uint32_t image_index,
+                              uint32_t wait_count, const VkSemaphore *waits) {
+    auto &f = *s->f;
+    VkResult res = s->result.load();
+    if (res < 0) {
+        // the swapchain is dead: forward so the app gets the authoritative error
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = wait_count;
+        pi.pWaitSemaphores = waits;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &s->sc;
+        pi.pImageIndices = &image_index;
+        std::lock_guard<std::mutex> lk(s->sc_mu);
+        return f.QueuePresentKHR(app_queue, &pi);
+    }
+    Frame fr;
+    fr.seq = ++s->seq;
+    fr.t_app = now_ns();
+    if (g_kfg_present_timestamp > 0 && g_kfg_present_timestamp <= fr.t_app &&
+        fr.t_app - g_kfg_present_timestamp < 200000000LL)
+        fr.t_app = g_kfg_present_timestamp;
+    g_kfg_present_timestamp = 0;
+    fr.idx = image_index;
+    bool capture = s->capture_on.load() && family == s->dd->family && image_index < s->scimg.size();
+    // never overwrite a history slot whose frame the pacer may still read (it can lag a
+    // few frames behind under load): present this one frame as is instead
+    if (capture && fr.seq > (uint64_t)S) {
+        uint64_t prev_occupant = fr.seq - S, need = s->oldest_needed.load();
+        if (need && prev_occupant >= need) {
+            capture = false;
+            s->st.dropped++;
+        }
+    }
+    if (capture) {
+        int slot = (int)(fr.seq % S);
+        // the slot is free once our GPU work reading it has finished
+        sub_wait(s, s->slotUse[slot]);
+        if (s->capPending[slot]) f.WaitForFences(s->dev, 1, &s->capFence[slot], VK_TRUE, UINT64_MAX);
+        f.ResetFences(s->dev, 1, &s->capFence[slot]);
+        std::vector<VkPipelineStageFlags> stages(wait_count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSemaphore sig[2] = {s->presentSem[image_index], s->capSem[slot]};
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = wait_count;
+        si.pWaitSemaphores = waits;
+        si.pWaitDstStageMask = stages.data();
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &s->capCmd[image_index * S + slot];
+        si.signalSemaphoreCount = 2;
+        si.pSignalSemaphores = sig;
+        VkResult r;
+        {
+            std::unique_lock<std::mutex> ql(s->dd->queue_mu, std::defer_lock);
+            if (s->dd->shared_queue && app_queue == s->dd->queue) ql.lock();
+            r = f.QueueSubmit(app_queue, 1, &si, s->capFence[slot]);
+        }
+        if (r == VK_SUCCESS) {
+            s->capPending[slot] = true;
+            fr.slot = slot;
+            s->finalValid[slot] = false;
+        } else {
+            LOGW("fg: capture submit failed %d", r);
+            fr.waits.assign(waits, waits + wait_count);
+        }
+    } else {
+        fr.waits.assign(waits, waits + wait_count);
+    }
+    {
+        std::lock_guard<std::mutex> lk(s->in_mu);
+        s->incoming.push_back(std::move(fr));
+    }
+    s->in_cv.notify_one();
+    res = s->result.load();
+    return res == VK_SUBOPTIMAL_KHR ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+}

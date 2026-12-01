@@ -1,0 +1,21 @@
+# KamiFG global defaults (edited by the KamiFG app)
+enabled=1
+engine=hybrid
+mode=target
+target_fps=120
+multiplier=2
+max_gen=5
+quality=quality
+hud_protect=1
+scene_cut=1
+passthrough_above=1
+min_source_fps=12
+frame_rate_vote=1
+display_timing=1
+latency_margin_us=1500
+npu_perf=balanced
+npu_model=0
+force_fifo=1
+extra_images=3
+stats=1
+debug_log=0

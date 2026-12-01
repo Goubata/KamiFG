@@ -1,0 +1,42 @@
+#version 450
+// Decodes the KFlowNet output (fp16 NHWC [h][w][5]: F(.5->0).xy, F(.5->1).xy in output
+// pixels, mask = weight of frame A) into game-oriented flows in full-resolution pixels.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0, std430) readonly buffer T { uint d[]; } t;
+layout(binding = 1, rgba16f) uniform writeonly image2D outFlow;  // F(.5->0).xy, F(.5->1).xy
+layout(binding = 2, r8) uniform writeonly image2D outMask;       // weight of frame A
+layout(binding = 3, rgba16f) uniform writeonly image2D outFb;    // feedback for the GPU search
+
+layout(push_constant) uniform P {
+    ivec2 tsize;      // OUTPUT tensor W, H
+    int channels;     // 5
+    int transpose;
+    float qscale, qoffset;  // unused (fp16)
+    vec2 to_full;     // output px -> full-res px (x, y in game orientation)
+    ivec4 ch;
+    vec4 sgn;
+    int kind, mask_ch;
+    float mask_pol, bias;
+} pc;
+
+float h(uint idx) {
+    uint w = t.d[idx >> 1u];
+    return (idx & 1u) == 0u ? unpackHalf2x16(w).x : unpackHalf2x16(w).y;
+}
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);  // tensor coordinates
+    if (g.x >= pc.tsize.x || g.y >= pc.tsize.y) return;
+    uint base = uint(g.y * pc.tsize.x + g.x) * uint(pc.channels);
+    vec2 f0 = vec2(h(base + 0u), h(base + 1u));
+    vec2 f1 = vec2(h(base + 2u), h(base + 3u));
+    float m = clamp(h(base + 4u), 0.0, 1.0);
+    ivec2 o = g;
+    if (pc.transpose != 0) { f0 = f0.yx; f1 = f1.yx; o = g.yx; }
+    f0 *= pc.to_full;
+    f1 *= pc.to_full;
+    imageStore(outFlow, o, vec4(f0, f1));
+    imageStore(outMask, o, vec4(m));
+    // NPU -> GPU feedback: centred half displacement c (F0 = -c, F1 = +c), the GPU's own form
+    imageStore(outFb, o, vec4((f1 - f0) * 0.5, 0.0, 0.0));
+}

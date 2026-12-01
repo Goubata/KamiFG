@@ -1,0 +1,21 @@
+#version 450
+// Capture pass: full-resolution history frame -> half-resolution perceptual luma.
+// One bilinear tap at the centre of each 2x2 block = exact 2x2 box filter.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, r8) uniform writeonly image2D dst;
+layout(push_constant) uniform P {
+    ivec2 dsize;
+    vec2 inv_src;   // 1 / source size
+    int srgb_view;  // 1: sampled values are linear (SRGB view) -> re-encode
+} pc;
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= pc.dsize.x || g.y >= pc.dsize.y) return;
+    vec2 uv = (vec2(g) * 2.0 + 1.0) * pc.inv_src;
+    vec3 c = texture(src, uv).rgb;
+    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (pc.srgb_view != 0) y = sqrt(max(y, 0.0));
+    imageStore(dst, g, vec4(y));
+}

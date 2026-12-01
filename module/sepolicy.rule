@@ -1,0 +1,73 @@
+# KamiFG: NPU (fastrpc/dmabuf), runtime in /data/local/tmp/kamifg, inline hooks in libvulkan
+allow untrusted_app vendor_qdsp_device chr_file { open read write ioctl getattr map }
+allow untrusted_app vendor_dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app vendor_file file { read open getattr map execute }
+allow untrusted_app vendor_file dir { search getattr open read }
+allow untrusted_app adsprpcd_file dir { search getattr open read }
+allow untrusted_app adsprpcd_file file { read open getattr map execute }
+allow untrusted_app shell_data_file dir { search getattr }
+allow untrusted_app apk_data_file dir { search getattr open read }
+allow untrusted_app apk_data_file file { read open getattr map execute }
+allow untrusted_app system_lib_file file { execmod }
+allow untrusted_app system_file file { execmod }
+allow untrusted_app_34 vendor_qdsp_device chr_file { open read write ioctl getattr map }
+allow untrusted_app_34 vendor_dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_34 dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_34 vendor_file file { read open getattr map execute }
+allow untrusted_app_34 vendor_file dir { search getattr open read }
+allow untrusted_app_34 adsprpcd_file dir { search getattr open read }
+allow untrusted_app_34 adsprpcd_file file { read open getattr map execute }
+allow untrusted_app_34 shell_data_file dir { search getattr }
+allow untrusted_app_34 apk_data_file dir { search getattr open read }
+allow untrusted_app_34 apk_data_file file { read open getattr map execute }
+allow untrusted_app_34 system_lib_file file { execmod }
+allow untrusted_app_34 system_file file { execmod }
+allow untrusted_app_32 vendor_qdsp_device chr_file { open read write ioctl getattr map }
+allow untrusted_app_32 vendor_dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_32 dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_32 vendor_file file { read open getattr map execute }
+allow untrusted_app_32 vendor_file dir { search getattr open read }
+allow untrusted_app_32 adsprpcd_file dir { search getattr open read }
+allow untrusted_app_32 adsprpcd_file file { read open getattr map execute }
+allow untrusted_app_32 shell_data_file dir { search getattr }
+allow untrusted_app_32 apk_data_file dir { search getattr open read }
+allow untrusted_app_32 apk_data_file file { read open getattr map execute }
+allow untrusted_app_32 system_lib_file file { execmod }
+allow untrusted_app_32 system_file file { execmod }
+allow untrusted_app_30 vendor_qdsp_device chr_file { open read write ioctl getattr map }
+allow untrusted_app_30 vendor_dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_30 dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_30 vendor_file file { read open getattr map execute }
+allow untrusted_app_30 vendor_file dir { search getattr open read }
+allow untrusted_app_30 adsprpcd_file dir { search getattr open read }
+allow untrusted_app_30 adsprpcd_file file { read open getattr map execute }
+allow untrusted_app_30 shell_data_file dir { search getattr }
+allow untrusted_app_30 apk_data_file dir { search getattr open read }
+allow untrusted_app_30 apk_data_file file { read open getattr map execute }
+allow untrusted_app_30 system_lib_file file { execmod }
+allow untrusted_app_30 system_file file { execmod }
+allow untrusted_app_29 vendor_qdsp_device chr_file { open read write ioctl getattr map }
+allow untrusted_app_29 vendor_dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_29 dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_29 vendor_file file { read open getattr map execute }
+allow untrusted_app_29 vendor_file dir { search getattr open read }
+allow untrusted_app_29 adsprpcd_file dir { search getattr open read }
+allow untrusted_app_29 adsprpcd_file file { read open getattr map execute }
+allow untrusted_app_29 shell_data_file dir { search getattr }
+allow untrusted_app_29 apk_data_file dir { search getattr open read }
+allow untrusted_app_29 apk_data_file file { read open getattr map execute }
+allow untrusted_app_29 system_lib_file file { execmod }
+allow untrusted_app_29 system_file file { execmod }
+allow untrusted_app_27 vendor_qdsp_device chr_file { open read write ioctl getattr map }
+allow untrusted_app_27 vendor_dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_27 dmabuf_system_heap_device chr_file { open read ioctl getattr map }
+allow untrusted_app_27 vendor_file file { read open getattr map execute }
+allow untrusted_app_27 vendor_file dir { search getattr open read }
+allow untrusted_app_27 adsprpcd_file dir { search getattr open read }
+allow untrusted_app_27 adsprpcd_file file { read open getattr map execute }
+allow untrusted_app_27 shell_data_file dir { search getattr }
+allow untrusted_app_27 apk_data_file dir { search getattr open read }
+allow untrusted_app_27 apk_data_file file { read open getattr map execute }
+allow untrusted_app_27 system_lib_file file { execmod }
+allow untrusted_app_27 system_file file { execmod }
