@@ -1,6 +1,6 @@
 id=kamifg
 name=KamiFG (GPU+NPU frame generation)
-version=v1.3.6
-versionCode=136
+version=v1.3.7
+versionCode=137
 author=Rakkashin
 description=Any-fps -> target-fps frame generation for Vulkan and OpenGL ES games. GPU motion search + NPU learned flow, per-pixel candidate selection, display-timed pacing. Configure in the KamiFG app.

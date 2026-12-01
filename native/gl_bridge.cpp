@@ -787,12 +787,14 @@ bool kfg_install_gl_hooks() {
 
 // Called before the game creates a Vulkan surface: a bridge on the same window steps aside
 // (synchronously -- only one producer may be connected to a window).
-void kfg_gl_yield_window(ANativeWindow *win) {
+void kfg_gl_yield_window(ANativeWindow *) {
     std::vector<Bridge *> hit;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        // the game renders with its own Vulkan swapchain from now on: every bridge steps
+        // aside (an Unreal title's start-up EGL surface may sit on another window)
         for (auto &kv : g_bridges)
-            if (kv.second->win == win) hit.push_back(kv.second);
+            hit.push_back(kv.second);
     }
     for (Bridge *b : hit) {
         std::unique_lock<std::mutex> lk(b->mu);

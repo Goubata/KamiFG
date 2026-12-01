@@ -209,8 +209,6 @@ struct FgSwapchain {
     int64_t refresh = 0;    // display refresh period (ns)
     int64_t refresh_t = 0;  // last refresh re-read
     int thermal = 0;        // AThermal status
-    uint64_t static_seq = 0;  // last pair judged by pair_static
-    int static_run = 0;       // consecutive static pairs
     double last_zero = 0, last_motion = 0;
     int64_t extra_margin = 0;
     int stable_ticks = 0;
@@ -1119,24 +1117,11 @@ bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero, doubl
     *raw = st[0] / (4096.0 * n);
     *zero = st[1] / (4096.0 * n);
     if (motion) *motion = st[3] / (16.0 * n);  // mean |vector| in full-res px
+    s->last_zero = *zero;                        // diagnostics in the stats file
+    s->last_motion = st[3] / (16.0 * n);
     return true;
 }
 
-// A pair counts as static only when nothing differs in place AND the search found no
-// motion; generation is paused only after several static pairs in a row, so slow camera
-// moves and small animations are never mistaken for a still screen.
-bool pair_static(FgSwapchain *s, const Frame &b) {
-    double raw = 0, zero = 0, motion = 0;
-    if (!pair_stats(s, b, &raw, &zero, &motion)) return false;
-    if (b.seq != s->static_seq) {
-        s->static_seq = b.seq;
-        bool still = zero < 0.0015 && motion < 0.15;
-        s->static_run = still ? s->static_run + 1 : 0;
-        s->last_zero = zero;
-        s->last_motion = motion;
-    }
-    return s->static_run >= 3;
-}
 
 // ------------------------------------------------------------------ present helpers
 VkResult present_image(FgSwapchain *s, uint32_t idx, VkSemaphore wait, int64_t desired) {
@@ -1643,20 +1628,8 @@ void pacer_main(FgSwapchain *s) {
         if (a && b && a->slot >= 0 && b->slot >= 0 && b->flow && a->seq + 1 == b->seq && b->t_s > a->t_s &&
             newest - a->seq <= (uint64_t)(S - 2)) {
             float alpha = (float)std::clamp((double)(tau - a->t_s) / (double)(b->t_s - a->t_s), 0.0, 1.0);
-            bool older_pending = false;  // keep presentation order: canvases go first
-            for (Frame &fr : s->frames) {
-                if (&fr == b) break;
-                if (!fr.presented) older_pending = true;
-            }
-            if (!older_pending && !cfg.hdr && pair_static(s, *b)) {
-                // nothing moves: show the real frame when its time comes, render nothing between
-                if (alpha >= 0.97f && !b->presented) {
-                    present_real(s, *b, T);
-                    b->shown = true;
-                }
-                s->st.static_skips++;
-                goto tick_done;
-            }
+            // a near-still screen is still shown at the target rate (players and fps counters
+            // expect it); the warp's per-pixel still fast path keeps such frames cheap
             Frame *canvas = nullptr;
             for (Frame &fr : s->frames)
                 if (!fr.presented && fr.slot >= 0) {
@@ -1669,7 +1642,6 @@ void pacer_main(FgSwapchain *s) {
                 s->stable_ticks = 0;
             }
         }
-    tick_done:
         // drop history older than 'a' once its image is released
         while (s->frames.size() > 2 && s->frames[0].presented && s->frames[1].t_s <= tau) s->frames.pop_front();
         s->oldest_needed = s->frames.empty() ? 0 : s->frames.front().seq;

@@ -87,7 +87,6 @@ flowchart TB
 ### 4. 軽さと省電力
 
 - 静止したピクセルは高速経路 (候補探索を省略)
-- 動きのない場面は生成そのものを停止
 - GPU だけで十分な場面では NPU を休ませる (信頼度ゲート)
 - NPU が効かないゲームでは NPU を自動停止
 - 発熱を検知すると NPU / GPU の負荷を段階的に下げる
@@ -155,7 +154,7 @@ flowchart LR
   crisp HUDs, no invented content. A **three-frame static-overlay lock** keeps HUD digits and gauges
   intact over fast-moving scenery. Quality: sharp Catmull-Rom resampling; Ultra: patch-consistency
   selection.
-- **Efficiency**: still-pixel fast path, static-scene skip, confidence-gated NPU, thermal-aware load.
+- **Efficiency**: still-pixel fast path, confidence-gated NPU, thermal-aware load.
 - **OpenGL ES** (zero-copy AImageReader → Vulkan), per-app **HDR mode** (SDR → HLG/BT.2020),
   with adjustable peak and white brightness (nits), per-app **refresh-rate lock** (VRR off), **HUD** with source/output fps and power, in-app updates.
 
