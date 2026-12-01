@@ -156,6 +156,7 @@ class OverlayService : Service() {
     private var genShare = 0.0
     private var lastStatic = -1L
     private var stillNow = false
+    private var genActive = false
 
     private fun render(s: Map<String, String>?, live: Boolean): CharSequence {
         val b = SpannableStringBuilder()
@@ -173,11 +174,13 @@ class OverlayService : Service() {
         val src = s["src_fps"]?.toDoubleOrNull() ?: 0.0
         val out = s["out_fps"]?.toDoubleOrNull() ?: 0.0
         val state = s["state"]
-        val gen = state == "2"
+        val gen = state == "2" && genActive  // only when generated frames really advance
         span("KamiFG ", StyleSpan(Typeface.BOLD))
+        val fgState = state == "2"
         when {
-            gen && stillNow -> span(tr("◐ 静止 (省電力)", "◐ still (saving)"), ForegroundColorSpan(0xFF80CBC4.toInt()))
+            fgState && stillNow -> span(tr("◐ 静止 (省電力)", "◐ still (saving)"), ForegroundColorSpan(0xFF80CBC4.toInt()))
             gen -> span(tr("● 補間中", "● FG on"), ForegroundColorSpan(0xFF3DDC84.toInt()))
+            fgState -> span(tr("◌ 生成待ち", "◌ waiting"), ForegroundColorSpan(0xFFFFB74D.toInt()))
             else -> span(tr("○ 素通し", "○ pass"), ForegroundColorSpan(0xFF9AA4AE.toInt()))
         }
         b.append("\n")
@@ -226,6 +229,7 @@ class OverlayService : Service() {
                     val share = (g - lastGen).toDouble() / ((r - lastReal) + (g - lastGen)).coerceAtLeast(1)
                     genShare = genShare * 0.5 + share.coerceIn(0.0, 1.0) * 0.5
                 }
+                genActive = lastGen >= 0 && g > lastGen
                 lastReal = r; lastGen = g
                 // nothing moves: generation is paused on purpose (static-scene skip)
                 val sk = s["static_skips"]?.toLongOrNull() ?: 0

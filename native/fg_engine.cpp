@@ -210,6 +210,8 @@ struct FgSwapchain {
     int64_t refresh_t = 0;  // last refresh re-read
     int thermal = 0;        // AThermal status
     double last_zero = 0, last_motion = 0;
+    uint64_t static_seq = 0;  // last pair judged by pair_static
+    int static_run = 0;       // consecutive static pairs
     int64_t extra_margin = 0;
     int stable_ticks = 0;
     bool fg_mode = false;
@@ -1123,6 +1125,19 @@ bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero, doubl
 }
 
 
+// A pair counts as static only when nothing differs in place AND the search found no
+// motion (finest level); generation pauses only after several static pairs in a row.
+bool pair_static(FgSwapchain *s, const Frame &b) {
+    double raw = 0, zero = 0, motion = 0;
+    if (!pair_stats(s, b, &raw, &zero, &motion)) return false;
+    if (b.seq != s->static_seq) {
+        s->static_seq = b.seq;
+        bool still = zero < 0.0015 && motion < 0.15;
+        s->static_run = still ? s->static_run + 1 : 0;
+    }
+    return s->static_run >= 3;
+}
+
 // ------------------------------------------------------------------ present helpers
 VkResult present_image(FgSwapchain *s, uint32_t idx, VkSemaphore wait, int64_t desired) {
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -1322,7 +1337,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
     int n = snprintf(buf, sizeof(buf),
                      "state=%d\nsrc_fps=%.1f\nout_fps=%.1f\nreal=%u\ngen=%u\ndropped=%u\nstarved=%u\nnpu=%s\n"
                      "npu_ms=%.2f\nnpu_used=%u\nnpu_late=%u\nengine=%d\nmode=%d\nsize=%ux%u\nrefresh=%.1f\n"
-                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\n",
+                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\nreleased=%u\nhistory=%zu\n",
                      s->st.state.load(), s->st.src_fps.load(), out_fps, real, gen, s->st.dropped.load(),
                      s->st.starved.load(),
                      !s->npu_on                                    ? "off"
@@ -1333,7 +1348,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
                                                                    : "untrusted",
                      s->st.npu_ms.load(), s->st.npu_used.load(), s->st.npu_late.load(), s->cfg.engine, s->cfg.mode,
                      s->ext.width, s->ext.height, s->refresh ? 1e9 / s->refresh : 0.0,
-                     s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load(), s->last_zero, s->last_motion);
+                     s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load(), s->last_zero, s->last_motion, s->st.released.load(), s->frames.size());
     std::string tmp = s->stats_path + ".tmp";
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
@@ -1628,8 +1643,20 @@ void pacer_main(FgSwapchain *s) {
         if (a && b && a->slot >= 0 && b->slot >= 0 && b->flow && a->seq + 1 == b->seq && b->t_s > a->t_s &&
             newest - a->seq <= (uint64_t)(S - 2)) {
             float alpha = (float)std::clamp((double)(tau - a->t_s) / (double)(b->t_s - a->t_s), 0.0, 1.0);
-            // a near-still screen is still shown at the target rate (players and fps counters
-            // expect it); the warp's per-pixel still fast path keeps such frames cheap
+            bool older_pending = false;  // keep presentation order: canvases go first
+            for (Frame &fr : s->frames) {
+                if (&fr == b) break;
+                if (!fr.presented) older_pending = true;
+            }
+            if (!older_pending && !cfg.hdr && pair_static(s, *b)) {
+                // nothing moves: show the real frame when its time comes, render nothing between
+                if (alpha >= 0.97f && !b->presented) {
+                    present_real(s, *b, T);
+                    b->shown = true;
+                }
+                s->st.static_skips++;
+                goto tick_done;
+            }
             Frame *canvas = nullptr;
             for (Frame &fr : s->frames)
                 if (!fr.presented && fr.slot >= 0) {
@@ -1642,8 +1669,22 @@ void pacer_main(FgSwapchain *s) {
                 s->stable_ticks = 0;
             }
         }
-        // drop history older than 'a' once its image is released
-        while (s->frames.size() > 2 && s->frames[0].presented && s->frames[1].t_s <= tau) s->frames.pop_front();
+    tick_done:
+        // drop history older than 'a'. A frame that never became a canvas (a capture gap
+        // after a menu, a stall or a scene cut broke the pair chain) is released now: left
+        // unpresented it would hold its swapchain image and history slot forever and block
+        // every later capture -- "FG on" but only real frames passed through.
+        while (s->frames.size() > 2 && s->frames[1].t_s <= tau) {
+            if (!s->frames[0].presented) {
+#ifdef KAMIFG_HOST_TEST
+                static const bool old_behaviour = getenv("KAMIFG_TEST_NORELEASE") != nullptr;
+                if (old_behaviour) break;
+#endif
+                present_real(s, s->frames[0], T);
+                s->st.released++;
+            }
+            s->frames.pop_front();
+        }
         s->oldest_needed = s->frames.empty() ? 0 : s->frames.front().seq;
 
         // ---- phase correction from presentation feedback
@@ -1859,6 +1900,11 @@ VkResult fg_swapchain_present(FgSwapchain *s, VkQueue app_queue, uint32_t family
     g_kfg_present_timestamp = 0;
     fr.idx = image_index;
     bool capture = s->capture_on.load() && family == s->dd->family && image_index < s->scimg.size();
+#ifdef KAMIFG_HOST_TEST
+    // test hook: KAMIFG_TEST_GAP=N skips the capture of every Nth frame (menu/stall gaps)
+    static const int test_gap = getenv("KAMIFG_TEST_GAP") ? atoi(getenv("KAMIFG_TEST_GAP")) : 0;
+    if (test_gap > 0 && fr.seq % (uint64_t)test_gap == 0) capture = false;
+#endif
     // never overwrite a history slot whose frame the pacer may still read (it can lag a
     // few frames behind under load): present this one frame as is instead
     if (capture && fr.seq > (uint64_t)S) {
