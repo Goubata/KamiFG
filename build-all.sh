@@ -8,7 +8,7 @@ STAGE="$ROOT/build/stage"
 
 [ -f "$ROOT/third_party/qairt/include/QNN/QnnInterface.h" ] || python3 -I "$ROOT/tools/fetch-qairt.py"
 python3 -I "$ROOT/build-native.py"
-(cd "$ROOT/app" && ./gradlew --offline -q assembleRelease)
+(cd "$ROOT/app" && ./gradlew --offline -q assembleRelease -Pkotlin.compiler.execution.strategy=in-process)
 
 rm -rf "$STAGE" && mkdir -p "$STAGE/zygisk" "$STAGE/qnn" "$STAGE/models" "$OUT"
 cp -r "$ROOT/module/." "$STAGE/"

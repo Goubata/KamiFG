@@ -72,12 +72,20 @@ public:
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        int s = api->connectCompanion();
+        // Right after boot the zygisk daemon may still be starting its companion: retry a few
+        // times instead of silently skipping the first launched game.
         bool got = false;
-        if (s >= 0) {
+        int tries = 0, last_fd = -1;
+        for (; tries < 5 && !got; tries++) {
+            if (tries) usleep(60000 * tries);
+            int s = api->connectCompanion();
+            last_fd = s;
+            if (s < 0) continue;
             got = xfer(s, pkg, sizeof(pkg), true) && xfer(s, &cfg, sizeof(cfg), false) && cfg.magic == KAMIFG_MAGIC;
             close(s);
         }
+        if (!got) LOGW("%s: settings unavailable (companion fd=%d after %d tries) - not armed", pkg, last_fd, tries);
+        else if (tries > 1) LOGI("%s: settings received after %d tries", pkg, tries);
         selected = got && cfg.targeted;
         if (!selected) {
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);

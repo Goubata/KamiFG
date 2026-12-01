@@ -154,6 +154,8 @@ class OverlayService : Service() {
     private var lastReal = -1L
     private var lastGen = -1L
     private var genShare = 0.0
+    private var lastStatic = -1L
+    private var stillNow = false
 
     private fun render(s: Map<String, String>?, live: Boolean): CharSequence {
         val b = SpannableStringBuilder()
@@ -173,8 +175,11 @@ class OverlayService : Service() {
         val state = s["state"]
         val gen = state == "2"
         span("KamiFG ", StyleSpan(Typeface.BOLD))
-        span(if (gen) tr("● 補間中", "● FG on") else tr("○ 素通し", "○ pass"),
-            ForegroundColorSpan(if (gen) 0xFF3DDC84.toInt() else 0xFF9AA4AE.toInt()))
+        when {
+            gen && stillNow -> span(tr("◐ 静止 (省電力)", "◐ still (saving)"), ForegroundColorSpan(0xFF80CBC4.toInt()))
+            gen -> span(tr("● 補間中", "● FG on"), ForegroundColorSpan(0xFF3DDC84.toInt()))
+            else -> span(tr("○ 素通し", "○ pass"), ForegroundColorSpan(0xFF9AA4AE.toInt()))
+        }
         b.append("\n")
         span("%.0f".format(src), RelativeSizeSpan(1.5f), StyleSpan(Typeface.BOLD), ForegroundColorSpan(0xFFB0BEC5.toInt()))
         span(" → ", RelativeSizeSpan(1.2f))
@@ -222,6 +227,10 @@ class OverlayService : Service() {
                     genShare = genShare * 0.5 + share.coerceIn(0.0, 1.0) * 0.5
                 }
                 lastReal = r; lastGen = g
+                // nothing moves: generation is paused on purpose (static-scene skip)
+                val sk = s["static_skips"]?.toLongOrNull() ?: 0
+                stillNow = lastStatic >= 0 && sk - lastStatic > 20
+                lastStatic = sk
             }
             // shown only while a game is running with KamiFG (fresh stats from the foreground app)
             val text = if (live) render(s, true) else null

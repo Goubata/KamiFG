@@ -27,7 +27,6 @@ save_state() {
     {
         echo "min=$(settings get system min_refresh_rate)"
         echo "peak=$(settings get system peak_refresh_rate)"
-        echo "mode=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 -o 'activeMode={id=[0-9]*' | sed 's/.*id=//')"
     } > "$SAVE"
 }
 
@@ -35,8 +34,9 @@ restore_state() {
     [ -f "$SAVE" ] || return
     min=$(grep '^min=' "$SAVE" | cut -d= -f2)
     peak=$(grep '^peak=' "$SAVE" | cut -d= -f2)
-    mode=$(grep '^mode=' "$SAVE" | cut -d= -f2)
-    [ -n "$mode" ] && service call SurfaceFlinger 1035 i32 "$mode" >/dev/null 2>&1
+    # release the forced display mode (an invalid id clears SurfaceFlinger's override):
+    # forcing the old mode again would keep variable refresh disabled
+    service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
     if [ -n "$min" ] && [ "$min" != "null" ]; then settings put system min_refresh_rate "$min"; else settings delete system min_refresh_rate; fi
     if [ -n "$peak" ] && [ "$peak" != "null" ]; then
         settings put system peak_refresh_rate 60     # nudge: makes the policy re-evaluate

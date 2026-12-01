@@ -179,7 +179,10 @@ object Store {
     /** Live stats written by the hook inside the game: key=value lines. */
     fun stats(pkg: String, sh: RootShell? = null): Map<String, String>? {
         require(pkg.matches(Regex("[A-Za-z0-9._]+")))
-        val cmd = "f=/data/data/$pkg/cache/kamifg_stats; [ -f \$f ] && echo age=\$((\$(date +%s) - \$(stat -c %Y \$f))) && cat \$f"
+        // through init's mount namespace: a root shell started by an app inherits the app's
+        // namespace, where other apps' /data/data directories are hidden (app data isolation)
+        val cmd = "f=/proc/1/root/data/data/$pkg/cache/kamifg_stats; [ -f \$f ] || f=/data/data/$pkg/cache/kamifg_stats; " +
+            "[ -f \$f ] && echo age=\$((\$(date +%s) - \$(stat -c %Y \$f))) && cat \$f"
         val t = (sh?.exec(cmd) ?: Root.out(cmd)) ?: return null
         if (t.isBlank()) return null
         return t.lineSequence().mapNotNull { l -> l.indexOf('=').takeIf { it > 0 }?.let { l.substring(0, it) to l.substring(it + 1) } }.toMap()
