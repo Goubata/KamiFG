@@ -141,3 +141,40 @@ bool fg_config_load_for(FgConfig *c, const char *pkg) {
     snprintf(c->package, sizeof(c->package), "%s", pkg);
     return c->targeted != 0;
 }
+
+// ------------------------------------------------------------------ logging
+#include <pthread.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#include <time.h>
+#include "log.h"
+
+char g_kfg_log_path[300] = {0};
+
+void kfg_log(int prio, const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    __android_log_write(prio, KFG_TAG, msg);
+    if (!g_kfg_log_path[0]) return;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    struct stat st;
+    bool trunc = stat(g_kfg_log_path, &st) == 0 && st.st_size > 512 * 1024;
+    int fd = open(g_kfg_log_path, O_WRONLY | O_CREAT | O_CLOEXEC | (trunc ? O_TRUNC : O_APPEND), 0600);
+    if (fd >= 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        struct tm tm;
+        localtime_r(&ts.tv_sec, &tm);
+        char line[1100];
+        const char lv = prio >= ANDROID_LOG_ERROR ? 'E' : prio == ANDROID_LOG_WARN ? 'W' : prio == ANDROID_LOG_INFO ? 'I' : 'D';
+        int n = snprintf(line, sizeof(line), "%02d-%02d %02d:%02d:%02d.%03ld %d %c %s\n", tm.tm_mon + 1, tm.tm_mday,
+                         tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000, (int)gettid(), lv, msg);
+        if (n > 0) (void)!write(fd, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
+        close(fd);
+    }
+    pthread_mutex_unlock(&mu);
+}

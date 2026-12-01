@@ -96,6 +96,8 @@ public:
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
+        if (selected && cfg.data_dir[0])
+            snprintf(g_kfg_log_path, sizeof(g_kfg_log_path), "%s/cache/kamifg_log.txt", cfg.data_dir);
         if (!selected) return;
         g_cfg = cfg;
         g_kamifg_verbose = cfg.debug_log;

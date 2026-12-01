@@ -2,9 +2,13 @@
 #include <android/log.h>
 
 extern int g_kamifg_verbose;
+// Also appended to <app data>/cache/kamifg_log.txt once set: some games silence their
+// process' logcat output entirely, so the file is the reliable record.
+extern char g_kfg_log_path[300];
+void kfg_log(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 #define KFG_TAG "kamifg"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, KFG_TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, KFG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, KFG_TAG, __VA_ARGS__)
-#define LOGD(...) do { if (g_kamifg_verbose) __android_log_print(ANDROID_LOG_DEBUG, KFG_TAG, __VA_ARGS__); } while (0)
+#define LOGI(...) kfg_log(ANDROID_LOG_INFO, __VA_ARGS__)
+#define LOGW(...) kfg_log(ANDROID_LOG_WARN, __VA_ARGS__)
+#define LOGE(...) kfg_log(ANDROID_LOG_ERROR, __VA_ARGS__)
+#define LOGD(...) do { if (g_kamifg_verbose) kfg_log(ANDROID_LOG_DEBUG, __VA_ARGS__); } while (0)

@@ -13,3 +13,8 @@ static inline int __android_log_print(int prio, const char *tag, const char *fmt
     va_end(ap);
     return 0;
 }
+static inline int __android_log_write(int prio, const char *tag, const char *msg) {
+    static const char lv[] = "??VDIWEF";
+    fprintf(stderr, "%c/%s: %s\n", lv[prio & 7], tag, msg);
+    return 0;
+}

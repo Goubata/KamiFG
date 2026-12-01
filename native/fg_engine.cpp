@@ -209,6 +209,9 @@ struct FgSwapchain {
     int64_t refresh = 0;    // display refresh period (ns)
     int64_t refresh_t = 0;  // last refresh re-read
     int thermal = 0;        // AThermal status
+    uint64_t static_seq = 0;  // last pair judged by pair_static
+    int static_run = 0;       // consecutive static pairs
+    double last_zero = 0, last_motion = 0;
     int64_t extra_margin = 0;
     int stable_ticks = 0;
     bool fg_mode = false;
@@ -714,7 +717,7 @@ bool setup(FgSwapchain *s) {
     if (!make_img(s, s->dummyFlow, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, su) ||
         !make_img(s, s->dummyMask, 1, 1, VK_FORMAT_R8_UNORM, su))
         return false;
-    if (!make_buf(s, s->stats, 16 * S, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
+    if (!make_buf(s, s->stats, 32 * S, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
                   false))
         return false;
 
@@ -932,7 +935,7 @@ bool setup_npu(FgSwapchain *s) {
     return true;
 }
 
-bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero);
+bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero, double *motion);
 
 // ------------------------------------------------------------------ flow
 void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
@@ -941,7 +944,7 @@ void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
     int sa = a.slot, sb = b.slot;
     VkCommandBuffer cb;
     int k = sub_begin(s, &cb, 1);
-    f.CmdFillBuffer(cb, s->stats.buf, (VkDeviceSize)sb * 16, 16, 0);
+    f.CmdFillBuffer(cb, s->stats.buf, (VkDeviceSize)sb * 32, 32, 0);
     barrier_compute(s, cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -970,9 +973,10 @@ void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
         pm.radius = coarsest ? std::clamp((int)ceilf(0.30f * s->ext.width / pm.lscale), 6, 14) : 8;
         pm.refine = refine;
         pm.lambda = 0.15f;
-        pm.flags = (temporal ? 1 : 0) | (cfg.quality >= FG_Q_BALANCED ? 2 : 0) | (coarsest ? 4 : 0) |
+        // stats per slot: [0..3] coarsest level (scene cut), [4..7] finest level (static / NPU gate)
+        pm.flags = (temporal ? 1 : 0) | (cfg.quality >= FG_Q_BALANCED ? 2 : 0) | ((coarsest || j == s->jf) ? 4 : 0) |
                    (npu_fb ? 8 : 0);
-        pm.stats_base = sb * 4;
+        pm.stats_base = sb * 8 + (coarsest ? 0 : 4);
         f.CmdPushConstants(cb, s->pMe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pm), &pm);
         f.CmdDispatch(cb, groups(s->gw[j], 8), groups(s->gh[j], 8), 1);
         barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -998,7 +1002,7 @@ void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
     // so the feedback loop and the trust statistics stay fresh
     if (npu_job && s->npu->calibrated() && (b.seq & 3) != 0) {
         double raw = 0, zero = 0;
-        if (pair_stats(s, a, &raw, &zero) && raw < 0.004 && raw < zero * 0.35) {
+        if (pair_stats(s, a, &raw, &zero, nullptr) && raw < 0.004 && raw < zero * 0.35) {
             npu_job = false;
             s->st.npu_gated++;
         }
@@ -1095,7 +1099,7 @@ void npu_worker(FgSwapchain *s) {
 // identical: generating in-between frames would only burn GPU time and power.
 // Motion-pass statistics of pair (prev, b) once its submission has finished:
 // mean residual after compensation (raw) and without motion (zero). false = not ready.
-bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero) {
+bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero, double *motion) {
     if (!b.flow_sub || !s->stats.map) return false;
     {
         std::lock_guard<std::mutex> lk(s->sub_mu);
@@ -1108,16 +1112,30 @@ bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero) {
         r.size = VK_WHOLE_SIZE;
         s->f->InvalidateMappedMemoryRanges(s->dev, 1, &r);
     }
-    const uint32_t *st = (const uint32_t *)s->stats.map + b.slot * 4;
+    // finest-level statistics (the coarsest level cannot see slow motion); a single-level
+    // pyramid has only the coarsest set
+    const uint32_t *st = (const uint32_t *)s->stats.map + b.slot * 8 + (s->nlev - 1 > s->jf ? 4 : 0);
     uint32_t n = std::max<uint32_t>(st[2], 1);
     *raw = st[0] / (4096.0 * n);
     *zero = st[1] / (4096.0 * n);
+    if (motion) *motion = st[3] / (16.0 * n);  // mean |vector| in full-res px
     return true;
 }
 
+// A pair counts as static only when nothing differs in place AND the search found no
+// motion; generation is paused only after several static pairs in a row, so slow camera
+// moves and small animations are never mistaken for a still screen.
 bool pair_static(FgSwapchain *s, const Frame &b) {
-    double raw = 0, zero = 0;
-    return pair_stats(s, b, &raw, &zero) && zero < 0.0035;  // mean difference without motion
+    double raw = 0, zero = 0, motion = 0;
+    if (!pair_stats(s, b, &raw, &zero, &motion)) return false;
+    if (b.seq != s->static_seq) {
+        s->static_seq = b.seq;
+        bool still = zero < 0.0015 && motion < 0.15;
+        s->static_run = still ? s->static_run + 1 : 0;
+        s->last_zero = zero;
+        s->last_motion = motion;
+    }
+    return s->static_run >= 3;
 }
 
 // ------------------------------------------------------------------ present helpers
@@ -1285,7 +1303,7 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
     pw.flags = flags;
     pw.gw = (int32_t)s->gw[s->jf];
     pw.gh = (int32_t)s->gh[s->jf];
-    pw.stats_base = b.slot * 4;
+    pw.stats_base = b.slot * 8;
     pw.occl = cfg.quality >= FG_Q_QUALITY ? 3.0f : 2.0f;
     f.CmdPushConstants(cb, s->pWarp.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pw), &pw);
     f.CmdDraw(cb, 3, 1, 0, 0);
@@ -1319,7 +1337,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
     int n = snprintf(buf, sizeof(buf),
                      "state=%d\nsrc_fps=%.1f\nout_fps=%.1f\nreal=%u\ngen=%u\ndropped=%u\nstarved=%u\nnpu=%s\n"
                      "npu_ms=%.2f\nnpu_used=%u\nnpu_late=%u\nengine=%d\nmode=%d\nsize=%ux%u\nrefresh=%.1f\n"
-                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\n",
+                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\n",
                      s->st.state.load(), s->st.src_fps.load(), out_fps, real, gen, s->st.dropped.load(),
                      s->st.starved.load(),
                      !s->npu_on                                    ? "off"
@@ -1330,7 +1348,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
                                                                    : "untrusted",
                      s->st.npu_ms.load(), s->st.npu_used.load(), s->st.npu_late.load(), s->cfg.engine, s->cfg.mode,
                      s->ext.width, s->ext.height, s->refresh ? 1e9 / s->refresh : 0.0,
-                     s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load());
+                     s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load(), s->last_zero, s->last_motion);
     std::string tmp = s->stats_path + ".tmp";
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
