@@ -71,6 +71,9 @@ sequenceDiagram
 各ピクセルで次の候補を試し、前後のフレームが最もよく一致するものを採用します。
 存在しない絵を作らないので、HUD や文字はくっきり、ゴーストや崩れが出にくくなります。
 
+**3 フレーム静止ロック (独自)**: 3 枚のフレームで同じ位置・同じ色のピクセルは HUD・文字・メーターと
+判断し、動く背景から描き直さずに固定します。速度計の数字やメーターの目盛りが崩れません。
+
 ```mermaid
 flowchart TB
     P((ピクセル)) --> Z["動きなし<br/>(HUD・静止部分)"]
@@ -101,7 +104,8 @@ flowchart TB
 ### その他の機能
 
 - **OpenGL ES 対応**: EGL サーフェスを AImageReader に差し替え、ゼロコピーで Vulkan に取り込んで同じエンジンで補間
-- **HDR モード** (アプリごと・オン/オフ): SDR 映像を HDR (HLG / BT.2020) に変換し、起動中だけ画面を HDR 表示に
+- **HDR モード** (アプリごと・オン/オフ): SDR 映像を HDR (HLG / BT.2020) に変換し、起動中だけ画面を HDR 表示に。
+  **HDR ピーク輝度**と**白の明るさ**を nits 単位で調整可能 (パネルの最大輝度を自動取得)
 - **リフレッシュレート固定** (アプリごと): 起動中だけ画面を指定 Hz に固定し可変リフレッシュを無効化。60/120fps の頭打ちを防止
 - **HUD**: 元の FPS → 補間後の FPS、倍率、生成割合、画面 Hz、NPU/GPU 時間、消費電力 (項目ごとに切替)
 - **設定アプリ**: アプリごとの設定、プリセット、クイック設定タイル、モニター、セルフテスト、起動時のアップデート確認 (ワンタップ更新)
@@ -148,11 +152,12 @@ flowchart LR
   ~2.3 ms), and the refined motion seeds the GPU search of the next pair. The GPU covers instantly
   whenever the NPU is late.
 - **Per-pixel candidate selection** (zero / GPU / NPU / boundary vectors) by two-frame agreement:
-  crisp HUDs, no invented content. Quality: sharp Catmull-Rom resampling; Ultra: patch-consistency
+  crisp HUDs, no invented content. A **three-frame static-overlay lock** keeps HUD digits and gauges
+  intact over fast-moving scenery. Quality: sharp Catmull-Rom resampling; Ultra: patch-consistency
   selection.
 - **Efficiency**: still-pixel fast path, static-scene skip, confidence-gated NPU, thermal-aware load.
 - **OpenGL ES** (zero-copy AImageReader → Vulkan), per-app **HDR mode** (SDR → HLG/BT.2020),
-  per-app **refresh-rate lock** (VRR off), **HUD** with source/output fps and power, in-app updates.
+  with adjustable peak and white brightness (nits), per-app **refresh-rate lock** (VRR off), **HUD** with source/output fps and power, in-app updates.
 
 Install the release zip with KernelSU/Magisk/APatch and reboot, then pick a game and a preset in
 the KamiFG app. Build: `./build-all.sh`. Logs: `logcat -s kamifg`.

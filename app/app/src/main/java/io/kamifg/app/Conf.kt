@@ -27,6 +27,9 @@ data class Conf(
     val stats: Boolean = true,
     val debugLog: Boolean = false,
     val hdr: Boolean = false,  // SDR -> HDR (HLG) output while this app runs
+    val hdrPeak: Int = 1000,   // highlight peak (nits)
+    val hdrWhite: Int = 250,   // SDR white level (nits)
+    val hdrPanel: Int = 1000,  // panel peak luminance (nits), measured by the app
     val refreshHz: Int = -1,  // -1 lock to the FG target, 0 system, N lock the panel to N Hz
 ) {
     enum class Engine(val key: String) { GPU("gpu"), NPU("npu"), HYBRID("hybrid") }
@@ -58,6 +61,9 @@ data class Conf(
         append("debug_log=").append(b(debugLog)).append('\n')
         append("refresh_hz=").append(refreshHz).append('\n')
         append("hdr=").append(b(hdr)).append('\n')
+        append("hdr_peak=").append(hdrPeak).append('\n')
+        append("hdr_white=").append(hdrWhite).append('\n')
+        append("hdr_panel=").append(hdrPanel).append('\n')
     }
 
     companion object {
@@ -84,6 +90,9 @@ data class Conf(
                     "hud_protect" -> c.copy(hudProtect = bool)
                     "scene_cut" -> c.copy(sceneCut = bool)
                     "hdr" -> c.copy(hdr = bool)
+                    "hdr_peak" -> c.copy(hdrPeak = (n ?: c.hdrPeak).coerceIn(100, 10000))
+                    "hdr_white" -> c.copy(hdrWhite = (n ?: c.hdrWhite).coerceIn(50, 2000))
+                    "hdr_panel" -> c.copy(hdrPanel = (n ?: c.hdrPanel).coerceIn(100, 10000))
                     "passthrough_above" -> c.copy(passthroughAbove = bool)
                     "min_source_fps" -> c.copy(minSourceFps = (n ?: c.minSourceFps).coerceIn(0, 120))
                     "frame_rate_vote" -> c.copy(frameRateVote = bool)

@@ -65,7 +65,10 @@ struct FgConfig {
     int32_t debug_log;         // verbose logcat
     int32_t gl;                // also hook OpenGL ES (eglSwapBuffers)
     int32_t hdr;               // SDR -> HDR (HLG) output while generating
-    int32_t reserved[7];
+    int32_t hdr_peak;          // HDR highlight peak (nits)
+    int32_t hdr_white;         // SDR white level in HDR (nits)
+    int32_t hdr_panel;         // panel peak luminance (nits, written by the app)
+    int32_t reserved[4];
     char package[128];
     char data_dir[256];
 };
@@ -96,6 +99,9 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->debug_log = 0;
     c->gl = 1;
     c->hdr = 0;
+    c->hdr_peak = 1000;
+    c->hdr_white = 250;
+    c->hdr_panel = 1000;
 }
 
 // Parses "key=value" text into c (unknown keys ignored). Implemented in config.cpp.

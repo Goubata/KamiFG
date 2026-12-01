@@ -53,6 +53,9 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "debug_log")) c->debug_log = parse_bool(v);
     else if (!strcmp(k, "gl")) c->gl = parse_bool(v);
     else if (!strcmp(k, "hdr")) c->hdr = parse_bool(v);
+    else if (!strcmp(k, "hdr_peak")) c->hdr_peak = atoi(v);
+    else if (!strcmp(k, "hdr_white")) c->hdr_white = atoi(v);
+    else if (!strcmp(k, "hdr_panel")) c->hdr_panel = atoi(v);
 }
 
 char *trim(char *s) {

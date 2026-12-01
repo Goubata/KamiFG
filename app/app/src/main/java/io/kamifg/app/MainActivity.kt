@@ -391,9 +391,24 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
     Section(tr("画面の乱れ対策", "Artifact protection"))
     SwitchRow(tr("HUD/UI保護", "HUD/UI protection"), c.hudProtect, tr("静止した文字やボタンをくっきり保つ", "Keeps static text and buttons crisp")) { onChange(c.copy(hudProtect = it)) }
     SwitchRow(tr("シーン切替検出", "Scene-cut detection"), c.sceneCut, tr("カット切替時に混ぜない", "Never blends across cuts")) { onChange(c.copy(sceneCut = it)) }
+    val ctxHdr = androidx.compose.ui.platform.LocalContext.current
     SwitchRow(tr("HDRモード (このアプリの起動中)", "HDR mode (while this app runs)"), c.hdr,
         tr("SDRの映像をHDRに変換し、画面をHDR表示に切り替えます (ハイライトが明るく鮮やかに)",
-           "Converts the SDR picture to HDR and switches the display to HDR (brighter, richer highlights)")) { onChange(c.copy(hdr = it)) }
+           "Converts the SDR picture to HDR and switches the display to HDR (brighter, richer highlights)")) {
+        onChange(c.copy(hdr = it, hdrPanel = panelNits(ctxHdr)))
+    }
+    if (c.hdr) {
+        val panel = panelNits(ctxHdr)
+        Text(tr("HDRピーク輝度: ${c.hdrPeak} nits (画面の最大 ${panel} nits)", "HDR peak brightness: ${c.hdrPeak} nits (panel max ${panel} nits)"))
+        Slider(c.hdrPeak.toFloat(), { onChange(c.copy(hdrPeak = (it / 50).toInt() * 50, hdrPanel = panel)) },
+            valueRange = 200f..maxOf(panel, 400).toFloat())
+        Text(tr("白の明るさ (SDRの白): ${c.hdrWhite} nits", "White brightness (SDR white): ${c.hdrWhite} nits"))
+        Slider(c.hdrWhite.toFloat(), { onChange(c.copy(hdrWhite = (it / 10).toInt() * 10, hdrPanel = panel)) },
+            valueRange = 80f..minOf(maxOf(c.hdrPeak, 200), 800).toFloat())
+        Text(tr("白を上げると全体が明るく、ピークを上げると光や反射がより輝きます",
+                "Higher white = brighter overall; higher peak = brighter lights and reflections"),
+            style = MaterialTheme.typography.bodySmall)
+    }
     SwitchRow(tr("目標以上なら素通し", "Pass through above target"), c.passthroughAbove) { onChange(c.copy(passthroughAbove = it)) }
 
     Spacer(Modifier.height(8.dp))
@@ -616,3 +631,12 @@ object Status {
             "echo '--- logcat'; logcat -d -s kamifg | tail -n 800; } > /sdcard/Download/kamifg_log.txt 2>&1; chmod 0644 /sdcard/Download/kamifg_log.txt"
     ).ok
 }
+
+
+// Panel peak luminance in nits (HDR capabilities of the built-in display)
+@Suppress("DEPRECATION")
+fun panelNits(ctx: android.content.Context): Int = try {
+    val dm = ctx.getSystemService(android.hardware.display.DisplayManager::class.java)
+    val l = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.hdrCapabilities?.desiredMaxLuminance ?: 0f
+    if (l > 100f) l.toInt() else 1000
+} catch (_: Throwable) { 1000 }

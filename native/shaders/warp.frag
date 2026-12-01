@@ -17,6 +17,7 @@ layout(binding = 2) uniform sampler2D gpuFlow;  // xy: centred half displacement
 layout(binding = 3) uniform sampler2D npuFlow;  // xy: F(.5->0), zw: F(.5->1) (full px)
 layout(binding = 4) uniform mediump sampler2D npuMask;
 layout(binding = 5, std430) readonly buffer Stats { uint s[]; } stats;
+layout(binding = 6) uniform mediump sampler2D Prev;  // a third frame (before A) for the static-overlay lock
 
 layout(push_constant) uniform P {
     vec2 inv_size;
@@ -25,6 +26,8 @@ layout(push_constant) uniform P {
     ivec2 gsize;      // GPU flow grid size
     int stats_base;
     float occl;       // occlusion sharpening strength
+    float hdr_w;      // HLG scene-linear level of SDR white
+    float hdr_b;      // highlight expansion up to the chosen peak (>= 1)
 } pc;
 
 mediump vec4 ca_best, cb_best;
@@ -102,6 +105,17 @@ void synth() {
     // zero motion: exact for static content; slight preference only with HUD protection
     try_cand(p, vec2(0.0), vec2(0.0), (pc.flags & 4) != 0 ? -0.004 : 0.002, -1.0);
 
+    // three-frame static-overlay lock: identical at the same place in three frames means a
+    // HUD / text / dial pixel (moving scenery practically never stays put that long). It is
+    // never re-drawn from moving background -- no broken digits, no swimming gauges.
+    if ((pc.flags & 512) != 0) {
+        mediump vec4 c = texture(Prev, p * pc.inv_size);
+        if (diff(ca_best, cb_best) < 0.010 && diff(c, ca_best) < 0.010) {
+            outColor = mix(ca_best, cb_best, t);
+            return;
+        }
+    }
+
     if ((pc.flags & 1) != 0) {
         vec2 c = texture(gpuFlow, p * pc.inv_size).xy;
         // still pixel fast path: both frames agree in place and the local motion is
@@ -130,10 +144,13 @@ void synth() {
         vec2 c3 = texelFetch(gpuFlow, clamp(g0 + ivec2(1, 1), ivec2(0), pc.gsize - 1), 0).xy;
         vec2 lo = min(min(c0, c1), min(c2, c3)), hi = max(max(c0, c1), max(c2, c3));
         if (max(hi.x - lo.x, hi.y - lo.y) > 0.5) {  // > 1 px of displacement disagreement
-            try_cand(p, -2.0 * t * c0, 2.0 * (1.0 - t) * c0, 0.002, -1.0);
-            try_cand(p, -2.0 * t * c1, 2.0 * (1.0 - t) * c1, 0.002, -1.0);
-            try_cand(p, -2.0 * t * c2, 2.0 * (1.0 - t) * c2, 0.002, -1.0);
-            try_cand(p, -2.0 * t * c3, 2.0 * (1.0 - t) * c3, 0.002, -1.0);
+            // a pure grid vector must be clearly better than the smooth field: the candidate
+            // set changes at every cell edge, so near-ties would flip and draw square tiles
+            float rb = 0.004 + 0.3 * err_best;
+            try_cand(p, -2.0 * t * c0, 2.0 * (1.0 - t) * c0, rb, -1.0);
+            try_cand(p, -2.0 * t * c1, 2.0 * (1.0 - t) * c1, rb, -1.0);
+            try_cand(p, -2.0 * t * c2, 2.0 * (1.0 - t) * c2, rb, -1.0);
+            try_cand(p, -2.0 * t * c3, 2.0 * (1.0 - t) * c3, rb, -1.0);
         }
     }
 
@@ -172,11 +189,12 @@ vec3 to_hdr(vec3 c) {
                         0.3293, 0.9195, 0.0880,
                         0.0433, 0.0114, 0.8956);
     vec3 r = max(M * lin, 0.0);
-    // highlight expansion: SDR white sits at HLG reference white (E = 0.26, signal 0.75);
-    // the brightest ~30% of the range is lifted smoothly toward the peak
+    // SDR white -> pc.hdr_w (the chosen white nits); the brightest ~40% of the range is lifted
+    // smoothly toward the chosen peak (pc.hdr_b = peak / white in HLG scene light)
     float y = dot(r, vec3(0.2627, 0.6780, 0.0593));
-    float boost = 1.0 + 2.6 * smoothstep(0.62, 1.0, y) * smoothstep(0.62, 1.0, y);
-    vec3 e = min(r * 0.26 * boost, vec3(1.0));
+    float k = smoothstep(0.6, 1.0, y);
+    float boost = 1.0 + (pc.hdr_b - 1.0) * k * k;
+    vec3 e = min(r * pc.hdr_w * boost, vec3(1.0));
     vec3 sig = vec3(hlg_oetf(e.r), hlg_oetf(e.g), hlg_oetf(e.b));
     // an sRGB attachment re-encodes what we write: hand it the value that encodes to sig
     return (pc.flags & 256) != 0 ? srgb_to_linear(sig) : sig;

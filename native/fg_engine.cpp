@@ -105,7 +105,7 @@ struct PcDec {
     int32_t kind, mask_ch;
     float mask_pol, bias;
 };
-struct PcWarp { float isx, isy, t; int32_t flags; int32_t gw, gh, stats_base; float occl; };
+struct PcWarp { float isx, isy, t; int32_t flags; int32_t gw, gh, stats_base; float occl, hdr_w, hdr_b; };
 
 struct Frame {
     uint64_t seq = 0;
@@ -399,7 +399,7 @@ bool make_warp(FgSwapchain *s, VkShaderModule vs, VkShaderModule fs) {
     rci.dependencyCount = 1;
     rci.pDependencies = &dep;
     if (f.CreateRenderPass(s->dev, &rci, nullptr, &s->rp) != VK_SUCCESS) return false;
-    if (!make_layout(s, s->pWarp, "cccccb", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
+    if (!make_layout(s, s->pWarp, "cccccbc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
 
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -753,7 +753,7 @@ bool setup(FgSwapchain *s) {
             s->sWarp[b][p] = alloc_set(s, s->pWarp);
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->dummyFlow), C(s->dummyMask),
-                       SB(s->stats)});
+                       SB(s->stats), C(s->hist[(b + S - 2) % S])});
         }
     }
 
@@ -911,7 +911,7 @@ bool setup_npu(FgSwapchain *s) {
             write_set(s, s->sPack[b][p], {C(s->hist[a]), C(s->hist[b]), SB(s->pack[p]), C(s->flowFinal[b]), SB(s->prior[p])});
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->npuFlow[p]), C(s->npuMask[p]),
-                       SB(s->stats)});
+                       SB(s->stats), C(s->hist[(b + S - 2) % S])});
         }
     }
     for (int p = 0; p < 2; p++) {
@@ -1268,9 +1268,19 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
     if (cfg.hud_protect) flags |= 4;
     if (cfg.scene_cut) flags |= 8;
     if (cfg.quality >= FG_Q_BALANCED && s->thermal < 3) flags |= 16;
+    if (cfg.hud_protect) flags |= 512;  // three-frame static overlay lock
     if (cfg.quality >= FG_Q_QUALITY && s->thermal < 2) flags |= 32;
     if (cfg.quality >= FG_Q_ULTRA && s->thermal < 2) flags |= 64;
-    if (cfg.hdr && s->hdr_on == 1) flags |= 128;
+    if (cfg.hdr && s->hdr_on == 1) {
+        flags |= 128;
+        // HLG is display-referred through the panel's OOTF: Yd = Lw * E^gamma
+        double Lw = cfg.hdr_panel > 100 ? cfg.hdr_panel : 1000.0;
+        double gamma = 1.2 + 0.42 * log10(Lw / 1000.0);
+        double ew = pow(std::clamp(cfg.hdr_white / Lw, 0.01, 1.0), 1.0 / gamma);
+        double ep = pow(std::clamp(cfg.hdr_peak / Lw, 0.01, 1.0), 1.0 / gamma);
+        pw.hdr_w = (float)ew;
+        pw.hdr_b = (float)std::max(1.0, ep / ew);
+    }
     if (s->srgb) flags |= 256;
     pw.flags = flags;
     pw.gw = (int32_t)s->gw[s->jf];
