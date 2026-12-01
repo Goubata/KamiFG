@@ -40,7 +40,7 @@ object Root {
 }
 
 /** One long-lived root shell for frequent polling (overlay), avoiding a su spawn per read. */
-class RootShell : AutoCloseable {
+class RootShell(private val timeoutMs: Long = 3000) : AutoCloseable {
     private var proc: Process? = null
     private var writer: OutputStreamWriter? = null
     private var reader: BufferedReader? = null
@@ -57,13 +57,26 @@ class RootShell : AutoCloseable {
             val marker = "__KFG_" + UUID.randomUUID().toString().replace("-", "") + "__"
             writer!!.write("$cmd\necho $marker\n")
             writer!!.flush()
-            val sb = StringBuilder()
-            while (true) {
-                val line = reader!!.readLine() ?: return null
-                if (line == marker) break
-                sb.append(line).append('\n')
+            // a stuck command (dumpsys under load) must never freeze the caller forever:
+            // kill the shell after the deadline, the next call starts a fresh one
+            val p = proc!!
+            val done = java.util.concurrent.atomic.AtomicBoolean(false)
+            val dog = Thread {
+                try { Thread.sleep(timeoutMs) } catch (_: InterruptedException) { return@Thread }
+                if (!done.get()) p.destroy()
+            }.apply { isDaemon = true; start() }
+            try {
+                val sb = StringBuilder()
+                while (true) {
+                    val line = reader!!.readLine() ?: run { close(); return null }
+                    if (line == marker) break
+                    sb.append(line).append('\n')
+                }
+                return sb.toString()
+            } finally {
+                done.set(true)
+                dog.interrupt()
             }
-            return sb.toString()
         } catch (e: Exception) {
             close()
             return null

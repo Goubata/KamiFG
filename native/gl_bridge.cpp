@@ -143,6 +143,8 @@ struct Bridge {
     std::condition_variable cv;
     int pending = 0;
     std::atomic<bool> stop{false};
+    std::atomic<bool> yield{false};  // the game takes the window with its own Vulkan swapchain
+    bool yielded = false;            // our Vulkan side is gone (guarded by mu)
     std::thread thread;
     bool ok = false;
 };
@@ -489,36 +491,8 @@ void on_image(void *ctx, AImageReader *) {
     b->cv.notify_one();
 }
 
-void bridge_main(Bridge *b) {
-    prctl(PR_SET_NAME, "kfg-glbridge");
-    b->ok = vk_init(b);
-    if (!b->ok) LOGW("gl: bridge unavailable, frames are dropped until the surface is recreated");
-    while (!b->stop) {
-        bool latest = false;
-        {
-            std::unique_lock<std::mutex> lk(b->mu);
-            b->cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return b->stop.load() || b->pending > 0; });
-            if (b->stop) break;
-            if (!b->pending) {
-                for (int j = 0; b->ok && j < RING; j++) release_slot(b, j, false);
-                continue;
-            }
-            // a backlog (bridge start-up, a stall) is skipped: only the newest frame matters
-            latest = b->pending > 1 && g_m.acquireLatestAsync;
-            b->pending = latest ? 0 : b->pending - 1;
-        }
-        AImage *img = nullptr;
-        int fd = -1;
-        media_status_t st = latest ? g_m.acquireLatestAsync(b->reader, &img, &fd)
-                                   : g_m.acquireNextAsync(b->reader, &img, &fd);
-        if (st != 0 || !img) continue;
-        if (!b->ok) {
-            if (fd >= 0) close(fd);
-            g_m.imageDelete(img);
-            continue;
-        }
-        present_frame(b, img, fd);
-    }
+// Destroys everything Vulkan of a bridge (its swapchain disconnects from the window).
+void vk_teardown(Bridge *b) {
     if (b->dev) {
         auto &v = b->vk;
         v.DeviceWaitIdle(b->dev);
@@ -540,6 +514,56 @@ void bridge_main(Bridge *b) {
     }
     if (b->vsurf) b->vk.DestroySurfaceKHR(b->inst, b->vsurf, nullptr);
     if (b->inst) b->vk.DestroyInstance(b->inst, nullptr);
+    b->dev = VK_NULL_HANDLE;
+    b->sc = VK_NULL_HANDLE;
+    b->vsurf = VK_NULL_HANDLE;
+    b->inst = VK_NULL_HANDLE;
+    b->imports.clear();
+    b->pool = VK_NULL_HANDLE;
+}
+
+void bridge_main(Bridge *b) {
+    prctl(PR_SET_NAME, "kfg-glbridge");
+    b->ok = vk_init(b);
+    if (!b->ok) LOGW("gl: bridge unavailable, frames are dropped until the surface is recreated");
+    while (!b->stop) {
+        bool latest = false;
+        {
+            std::unique_lock<std::mutex> lk(b->mu);
+            b->cv.wait_for(lk, std::chrono::milliseconds(100),
+                           [&] { return b->stop.load() || b->pending > 0 || (b->yield.load() && !b->yielded); });
+            if (b->stop) break;
+            if (b->yield && !b->yielded) {
+                lk.unlock();
+                vk_teardown(b);  // frees the window for the game's own swapchain
+                lk.lock();
+                b->ok = false;   // from now on frames are only drained (never blocks the game)
+                b->yielded = true;
+                b->cv.notify_all();
+                LOGI("gl: bridge yielded the window to the game's Vulkan swapchain");
+                continue;
+            }
+            if (!b->pending) {
+                for (int j = 0; b->ok && j < RING; j++) release_slot(b, j, false);
+                continue;
+            }
+            // a backlog (bridge start-up, a stall) is skipped: only the newest frame matters
+            latest = b->pending > 1 && g_m.acquireLatestAsync;
+            b->pending = latest ? 0 : b->pending - 1;
+        }
+        AImage *img = nullptr;
+        int fd = -1;
+        media_status_t st = latest ? g_m.acquireLatestAsync(b->reader, &img, &fd)
+                                   : g_m.acquireNextAsync(b->reader, &img, &fd);
+        if (st != 0 || !img) continue;
+        if (!b->ok) {
+            if (fd >= 0) close(fd);
+            g_m.imageDelete(img);
+            continue;
+        }
+        present_frame(b, img, fd);
+    }
+    vk_teardown(b);
 }
 
 // ------------------------------------------------------------------ EGL hooks
@@ -550,6 +574,12 @@ EGLBoolean hk_destroySurface(EGLDisplay, EGLSurface);
 
 bool should_bridge(EGLDisplay dpy, EGLConfig cfg, ANativeWindow *win) {
     if (!g_cfg.targeted || !g_cfg.gl || !win) return false;
+    // a Vulkan game (e.g. Unreal) may also make a short-lived EGL surface on its window:
+    // never bridge once the game itself uses Vulkan -- its swapchain gets frame generation
+    if (g_kfg_app_vk_instances.load() > 0) {
+        LOGI("gl: process renders with Vulkan, EGL surface left alone");
+        return false;
+    }
     char name[32] = {0};
     pthread_getname_np(pthread_self(), name, sizeof(name));
     if (!strncmp(name, "RenderThread", 12) || !strncmp(name, "hwui", 4)) return false;  // app UI (HWUI)
@@ -752,4 +782,22 @@ bool kfg_install_gl_hooks() {
     hook("eglGetProcAddress", (void *)hk_getProcAddress, (void **)&o_getProcAddress);
     LOGI("gl hooks: %d installed", ok);
     return o_createWindowSurface && o_swapBuffers && o_destroySurface;
+}
+
+
+// Called before the game creates a Vulkan surface: a bridge on the same window steps aside
+// (synchronously -- only one producer may be connected to a window).
+void kfg_gl_yield_window(ANativeWindow *win) {
+    std::vector<Bridge *> hit;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto &kv : g_bridges)
+            if (kv.second->win == win) hit.push_back(kv.second);
+    }
+    for (Bridge *b : hit) {
+        std::unique_lock<std::mutex> lk(b->mu);
+        b->yield = true;
+        b->cv.notify_all();
+        b->cv.wait_for(lk, std::chrono::milliseconds(1500), [&] { return b->yielded || b->stop.load(); });
+    }
 }

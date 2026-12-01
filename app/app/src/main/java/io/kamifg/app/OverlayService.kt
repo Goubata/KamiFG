@@ -124,6 +124,7 @@ class OverlayService : Service() {
         }
         lp.gravity = Gravity.TOP or Gravity.START
         lp.x = 24; lp.y = 96
+        tv.visibility = android.view.View.GONE
         wm.addView(tv, lp)
         view = tv
         placeAgain(tv)
@@ -222,8 +223,14 @@ class OverlayService : Service() {
                 }
                 lastReal = r; lastGen = g
             }
-            val text = render(s, live)
-            ui.post { view?.text = text }
+            // shown only while a game is running with KamiFG (fresh stats from the foreground app)
+            val text = if (live) render(s, true) else null
+            ui.post {
+                view?.let { v ->
+                    if (text != null) { v.text = text; v.visibility = android.view.View.VISIBLE }
+                    else v.visibility = android.view.View.GONE
+                }
+            }
             Thread.sleep(500)
         }
     }

@@ -17,6 +17,9 @@
 #include "fg.h"
 #include "log.h"
 
+// Vulkan instances created by the application itself (see fg.h)
+std::atomic<int> g_kfg_app_vk_instances{0};
+
 namespace {
 
 std::shared_mutex g_mu;
@@ -115,9 +118,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateInstance(const VkInstanceCreateInfo *ci,
     if (ci->pApplicationInfo) {
         const char *n = ci->pApplicationInfo->pApplicationName;
         id->framework = n && strcmp(n, "android framework") == 0;
+        id->bridge = n && strcmp(n, "kamifg-glbridge") == 0;
         id->api_version = ci->pApplicationInfo->apiVersion;
     }
     load_instance_fns(id);
+    if (!id->framework && !id->bridge) g_kfg_app_vk_instances++;
     std::unique_lock<std::shared_mutex> lk(g_mu);
     g_inst[*out] = id;
     LOGD("vk: instance %p%s", (void *)*out, id->framework ? " (framework)" : "");
@@ -318,6 +323,7 @@ VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue2(VkDevice dev, const VkDeviceQueueI
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateAndroidSurfaceKHR(VkInstance inst, const VkAndroidSurfaceCreateInfoKHR *ci,
                                                           const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
     InstanceData *id = find_in(g_inst, inst);
+    if (ci && ci->window && !(id && (id->bridge || id->framework))) kfg_gl_yield_window(ci->window);
     VkResult r = id && id->fn.CreateAndroidSurfaceKHR ? id->fn.CreateAndroidSurfaceKHR(inst, ci, a, out)
                                                        : o_CreateAndroidSurfaceKHR(inst, ci, a, out);
     if (r == VK_SUCCESS && ci->window) {

@@ -1404,7 +1404,9 @@ void refresh_update(FgSwapchain *s) {
         std::lock_guard<std::mutex> lk(s->sc_mu);
         r = s->f->GetRefreshCycleDurationGOOGLE(s->dev, s->sc, &rc);
     }
-    if (r == VK_SUCCESS && rc.refreshDuration > 2000000 && (int64_t)rc.refreshDuration != s->refresh) {
+    // measured periods jitter by a few microseconds: only a real mode change counts
+    if (r == VK_SUCCESS && rc.refreshDuration > 2000000 &&
+        std::llabs((int64_t)rc.refreshDuration - s->refresh) * 200 > std::max<int64_t>(s->refresh, 1)) {
         LOGI("fg: display refresh %.1f -> %.1f Hz", s->refresh ? 1e9 / s->refresh : 0.0, 1e9 / rc.refreshDuration);
         s->refresh = (int64_t)rc.refreshDuration;
     }

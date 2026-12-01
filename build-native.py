@@ -66,7 +66,7 @@ CC = ['clang++', '--target=aarch64-linux-android31', f'--sysroot={sysroot}', f'-
       '-ffunction-sections', '-fdata-sections', '-Wall', '-Wextra', '-Wno-unused-parameter',
       '-Wno-missing-field-initializers', '-Wno-unused-function', f'-I{out}', f'-I{qnn}']
 srcs = ['main.cpp', 'config.cpp', 'a64hook.cpp', 'vk_hooks.cpp', 'fg_engine.cpp', 'npu.cpp', 'gl_bridge.cpp']
-run(CC + ['-shared', '-nostdlib++', *[root / 'native' / s for s in srcs],
+run(CC + ['-shared', '-nostdlib++', '-Wl,-z,defs', *[root / 'native' / s for s in srcs],
           f'{libdir}/libc++_static.a', f'{libdir}/libc++abi.a',
           '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384', '-Wl,--build-id=none',
           '-Wl,-z,now', '-Wl,-z,relro', '-landroid', '-lnativewindow', '-lEGL', '-llog', '-ldl', '-lm',
@@ -77,7 +77,7 @@ run(['llvm-strip', '--strip-unneeded', out / 'libkamifg.so'])
 jni = root / 'app/app/src/main/jniLibs/arm64-v8a'
 jni.mkdir(parents=True, exist_ok=True)
 st_srcs = ['config.cpp', 'a64hook.cpp', 'vk_hooks.cpp', 'fg_engine.cpp', 'npu.cpp', 'gl_bridge.cpp', 'selftest/selftest.cpp', 'selftest/gltest.cpp']
-run(CC + ['-shared', '-nostdlib++', *[root / 'native' / s for s in st_srcs],
+run(CC + ['-shared', '-nostdlib++', '-Wl,-z,defs', *[root / 'native' / s for s in st_srcs],
           f'{libdir}/libc++_static.a', f'{libdir}/libc++abi.a',
           '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384',
           '-landroid', '-lnativewindow', '-lvulkan', '-lEGL', '-lGLESv3', '-llog', '-ldl', '-lm', '-o', jni / 'libkamifg_selftest.so'])

@@ -129,10 +129,16 @@ struct InstanceData {
     VkInstance instance = VK_NULL_HANDLE;
     InstanceFns fn;
     bool framework = false;  // HWUI ("android framework"): never touched
+    bool bridge = false;     // KamiFG's own GL bridge
     uint32_t api_version = VK_API_VERSION_1_0;
 };
 
 struct FgSwapchain;
+
+// Vulkan instances created by the application itself (not HWUI, not the GL bridge)
+extern std::atomic<int> g_kfg_app_vk_instances;
+// the GL bridge releases a window the game is about to use with Vulkan
+void kfg_gl_yield_window(ANativeWindow *win);
 
 struct DeviceData {
     VkDevice device = VK_NULL_HANDLE;
