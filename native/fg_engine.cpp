@@ -232,6 +232,7 @@ struct FgSwapchain {
     int64_t refresh_t = 0;  // last refresh re-read
     int thermal = 0;        // AThermal status
     double last_zero = 0, last_motion = 0;
+    int64_t want_since = 0;   // when the wanted mode started to differ (hysteresis)
     uint64_t static_seq = 0;  // last pair judged by pair_static
     int static_run = 0;       // consecutive static pairs
     int64_t extra_margin = 0;
@@ -1606,7 +1607,8 @@ void pacer_main(FgSwapchain *s) {
         double src = s->D ? 1e9 / s->D : 0;
         double out = 1e9 / O;
         bool want;
-        if (s->result.load() < 0 || !s->D || now - s->last_t_app > 250000000LL) want = false;
+        const bool hard_off = s->result.load() < 0 || !s->D || now - s->last_t_app > 250000000LL;
+        if (hard_off) want = false;
         else if (cfg.min_source_fps && src < cfg.min_source_fps) want = false;
         else if (cfg.passthrough_above) want = s->fg_mode ? src < out * 0.97 : src < out * 0.9;
         else want = src < out * 0.995;
@@ -1614,7 +1616,17 @@ void pacer_main(FgSwapchain *s) {
         // HDR: every frame must pass the converting output pass (no SDR/HDR flips)
         if (cfg.hdr && s->result.load() >= 0 && s->D && now - s->last_t_app <= 250000000LL) want = true;
         s->capture_on = want || s->fg_mode;
+        // time hysteresis: a source rate hovering around the target must not flip the mode
+        // every frame (each flip is a visible hitch); only a stalled/failed game switches at once
+        if (want != s->fg_mode && !hard_off) {
+            if (!s->want_since) s->want_since = now;
+            const int64_t hold = want ? 250000000LL : 400000000LL;
+            if (now - s->want_since < hold) want = s->fg_mode;
+        } else {
+            s->want_since = 0;
+        }
         if (want != s->fg_mode) {
+            s->want_since = 0;
             s->fg_mode = want;
             T = 0;
             LOGI("fg: %s (src %.1f fps -> out %.1f fps)", want ? "generating" : "passthrough", src, out);

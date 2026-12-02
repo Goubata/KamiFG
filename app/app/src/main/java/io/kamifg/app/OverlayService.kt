@@ -68,7 +68,11 @@ class OverlayService : Service() {
         val n = Notification.Builder(this, "overlay").setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle("KamiFG").setContentText(tr("HUD表示中", "HUD on")).build()
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        if (view == null && Settings.canDrawOverlays(this)) show() else if (view == null) stopSelf()
+        if (view == null && Settings.canDrawOverlays(this)) show()
+        else if (view == null) {
+            android.util.Log.w("kamifg", "HUD: no permission to display over other apps - not shown")
+            stopSelf()
+        }
         isRunning = true
         // started by the module while a game with KamiFG is in front; never restarted by the system
         return START_NOT_STICKY

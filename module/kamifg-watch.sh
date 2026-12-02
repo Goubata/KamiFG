@@ -108,6 +108,8 @@ while true; do
         hud_tick=$((hud_tick + 1))
         # (re)start on entering the game, and every 30 s while it stays in front (harmless if running)
         if [ "$fg" != "$hud_pkg" ] || [ "$hud_tick" -ge 30 ]; then
+            # granted from here (root daemon): some ROMs refuse appops from an app's su shell
+            [ "$fg" != "$hud_pkg" ] && appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
             am start-foreground-service -n io.kamifg.app/.OverlayService >/dev/null 2>&1
             hud_pkg="$fg"
             hud_tick=0
