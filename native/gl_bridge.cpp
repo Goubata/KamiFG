@@ -74,7 +74,7 @@ bool load_mediandk() {
         g_m.acquireLatestAsync = (decltype(g_m.acquireLatestAsync))dlsym(h, "AImageReader_acquireLatestImageAsync");
         g_m.getTimestamp = (decltype(g_m.getTimestamp))dlsym(h, "AImage_getTimestamp");
         g_m.imageDelete = (decltype(g_m.imageDelete))dlsym(h, "AImage_delete");
-        g_m.ok = g_m.newWithUsage && g_m.del && g_m.getWindow && g_m.setListener && g_m.acquireNextAsync &&
+        g_m.ok = g_m.newWithUsage && g_m.del && g_m.getWindow && g_m.acquireNextAsync &&
                  g_m.getHardwareBuffer && g_m.imageDelete;
     });
     return g_m.ok;
@@ -530,7 +530,7 @@ void bridge_main(Bridge *b) {
         bool latest = false;
         {
             std::unique_lock<std::mutex> lk(b->mu);
-            b->cv.wait_for(lk, std::chrono::milliseconds(100),
+            b->cv.wait_for(lk, std::chrono::milliseconds(20),
                            [&] { return b->stop.load() || b->pending > 0 || (b->yield.load() && !b->yielded); });
             if (b->stop) break;
             if (b->yield && !b->yielded) {
@@ -545,6 +545,18 @@ void bridge_main(Bridge *b) {
             }
             if (!b->pending) {
                 for (int j = 0; b->ok && j < RING; j++) release_slot(b, j, false);
+                // fallback for swap paths we do not see: pick up whatever is queued
+                lk.unlock();
+                AImage *img = nullptr;
+                int fd = -1;
+                if (g_m.acquireLatestAsync && g_m.acquireLatestAsync(b->reader, &img, &fd) == 0 && img) {
+                    if (b->ok) present_frame(b, img, fd);
+                    else {
+                        if (fd >= 0) close(fd);
+                        g_m.imageDelete(img);
+                    }
+                }
+                lk.lock();
                 continue;
             }
             // a backlog (bridge start-up, a stall) is skipped: only the newest frame matters
@@ -612,8 +624,10 @@ Bridge *make_bridge(ANativeWindow *win, EGLDisplay dpy, EGLConfig cfg) {
         delete b;
         return nullptr;
     }
-    AImageReader_ImageListener l{b, on_image};  // copied by the reader
-    g_m.setListener(b->reader, &l);
+    // No AImageReader listener: the system library would call into this module through a
+    // CFI check, and a module loaded outside the dynamic linker (some Zygisk loaders) is not
+    // in the CFI shadow -> SEGV_ACCERR in __cfi_slowpath. Frames are announced by our own
+    // eglSwapBuffers hook instead (after_swap), with a short polling fallback.
     b->thread = std::thread(bridge_main, b);
     return b;
 }
@@ -685,6 +699,13 @@ EGLBoolean hk_swapBuffersDamage(EGLDisplay dpy, EGLSurface s, EGLint *rects, EGL
 void (*hk_getProcAddress(const char *name))() {
     void (*r)() = o_getProcAddress(name);
     if (!r || !name) return r;
+    // the app's own UI renderer (HWUI) never gets our wrappers: system code may call function
+    // pointers through a CFI check, which does not know this module
+    {
+        char tn[32] = {0};
+        pthread_getname_np(pthread_self(), tn, sizeof(tn));
+        if (!strncmp(tn, "RenderThread", 12) || !strncmp(tn, "hwui", 4)) return r;
+    }
     if (!strcmp(name, "eglCreatePlatformWindowSurfaceEXT")) {
         o_createPlatformWindowSurfaceEXT = (PFN_createPlatformWindowSurfaceEXT)r;
         return (void (*)())hk_createPlatformWindowSurfaceEXT;
@@ -736,6 +757,7 @@ void after_swap(EGLSurface s) {
         if (it == g_bridges.end()) return;
         b = it->second;
     }
+    on_image(b, nullptr);  // the game just queued a frame into the reader
     const int t_interval = swap_interval();
     if (t_interval <= 0) return;
     int64_t period = b->refresh * t_interval;
