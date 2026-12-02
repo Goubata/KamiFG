@@ -70,7 +70,9 @@ void try_cand(vec2 p, vec2 fa, vec2 fb, float bias, float hint) {
     mediump vec4 a = texture(A, (p + fa) * pc.inv_size);
     mediump vec4 b = texture(B, (p + fb) * pc.inv_size);
     mediump float e = diff(a, b);
-    if ((pc.flags & 64) != 0) {
+    // patch cost >= half the centre cost: a candidate that cannot win skips the extra taps
+    // (identical result, far fewer fetches)
+    if ((pc.flags & 64) != 0 && e * 0.5 + bias < err_best) {
         // patch consistency: two diagonal bilinear taps (each a 2x2 footprint) make the
         // choice robust in flat/repetitive texture -- no isolated wrong-vector pixels
         vec2 o1 = vec2(1.5, 1.5), o2 = vec2(-1.5, 1.5);
@@ -79,6 +81,7 @@ void try_cand(vec2 p, vec2 fa, vec2 fb, float bias, float hint) {
             0.25 * (diff(texture(A, (p + fa + o2) * pc.inv_size), texture(B, (p + fb + o2) * pc.inv_size)) +
                     diff(texture(A, (p + fa - o2) * pc.inv_size), texture(B, (p + fb - o2) * pc.inv_size))) * 0.5;
     }
+    else if ((pc.flags & 64) != 0) e = e * 0.5 + 0.5;  // bounded out: cannot win
     e += bias;
     if (e < err_best) {
         err_best = e;

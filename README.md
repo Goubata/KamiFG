@@ -115,9 +115,7 @@ flowchart TB
 実測 (Snapdragon / Adreno 829、1440×3168 / 120Hz): 実フレームあたり GPU 約 1〜2ms、生成 1 枚あたり約 1〜2ms、NPU 約 2.3ms。
 
 ### 使い方
-1. Releases の `KamiFG-<version>.zip` を KernelSU / Magisk / APatch でインストールして再起動 (アプリも自動でインストールされます)。
-   `KamiFG-<version>-lite.zip` は NPU ランタイムを同梱しない軽量版 (約 3MB)。端末の QNN を使うため、多くの Snapdragon 端末では
-   通常版と同じく NPU が使えます (端末に QNN がない場合は GPU のみ)
+1. Releases の `KamiFG-<version>.zip` を KernelSU / Magisk / APatch でインストールして再起動 (アプリも自動でインストールされます)
 2. KamiFG アプリでゲームを選び、プリセット (例: 「神」) を選んで保存
 3. ゲームを起動。状態タブの「セルフテスト」で端末上の動作を確認できます
 
@@ -163,7 +161,7 @@ flowchart LR
 - **OpenGL ES** (zero-copy AImageReader → Vulkan), per-app **HDR mode** (SDR → HLG/BT.2020),
   (HLG or HDR10/PQ by panel) with paper white, peak, highlight boost, gamma, contrast and saturation controls, per-app **refresh-rate lock** (VRR off), **HUD** with source/output fps and power, in-app updates.
 
-Install the release zip with KernelSU/Magisk/APatch and reboot (`-lite.zip`: ~3 MB, no bundled NPU runtime — the device's QNN is used), then pick a game and a preset in
+Install the release zip with KernelSU/Magisk/APatch and reboot, then pick a game and a preset in
 the KamiFG app. Build: `./build-all.sh`. Logs: `logcat -s kamifg`.
 
 ## License
