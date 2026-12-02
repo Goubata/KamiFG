@@ -36,16 +36,21 @@ object Updater {
         conn.disconnect()
         val j = JSONObject(body)
         val tag = j.getString("tag_name")
-        var zip: String? = null
+        var full: String? = null
+        var lite: String? = null
         var apk: String? = null
         val assets = j.getJSONArray("assets")
         for (i in 0 until assets.length()) {
             val a = assets.getJSONObject(i)
             val name = a.getString("name")
             val url = a.getString("browser_download_url")
-            if (name.endsWith(".zip")) zip = url
+            if (name.endsWith("-lite.zip")) lite = url
+            else if (name.endsWith(".zip")) full = url
             if (name.endsWith(".apk")) apk = url
         }
+        // stay on the variant that is installed (the lite module has no bundled QNN runtime)
+        val installedLite = !Root.run("[ -d /data/adb/modules/kamifg/qnn ]").ok
+        val zip = if (installedLite) lite ?: full else full ?: lite
         if (newer(tag, current(c))) Release(tag, j.optString("body", ""), zip, apk) else null
     } catch (e: Exception) {
         null

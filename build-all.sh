@@ -25,5 +25,9 @@ cp "$ROOT/THIRD_PARTY.md" "$STAGE/licenses/"
 ZIP="$OUT/KamiFG-$VER.zip"
 rm -f "$ZIP"
 (cd "$STAGE" && zip -qr -9 "$ZIP" . -x '*.tmp')
+# lite: without the bundled QAIRT runtime (the device's own QNN is used; without one the NPU stays off)
+LITE="$OUT/KamiFG-$VER-lite.zip"
+rm -f "$LITE"
+(cd "$STAGE" && zip -qr -9 "$LITE" . -x '*.tmp' -x 'qnn/*' -x 'licenses/QAIRT-LICENSE.pdf')
 cp "$ROOT/app/app/build/outputs/apk/release/app-release.apk" "$OUT/KamiFG-$VER.apk"
-ls -la "$ZIP" "$OUT/KamiFG-$VER.apk"
+ls -la "$ZIP" "$LITE" "$OUT/KamiFG-$VER.apk"
