@@ -50,7 +50,7 @@ public:
 private:
     NpuFlow() = default;
     void init_thread(int model_choice, int perf, std::string cache_dir);
-    bool init(int model_choice, int perf, const std::string &cache_dir);
+    bool init(int model_choice, int perf, const std::string &cache_dir, bool bundled_only, bool *retry_bundled);
 
     std::atomic<int> state_{0};
     NpuInfo info_;

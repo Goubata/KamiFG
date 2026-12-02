@@ -109,8 +109,16 @@ while true; do
         # (re)start on entering the game, and every 30 s while it stays in front (harmless if running)
         if [ "$fg" != "$hud_pkg" ] || [ "$hud_tick" -ge 30 ]; then
             # granted from here (root daemon): some ROMs refuse appops from an app's su shell
-            [ "$fg" != "$hud_pkg" ] && appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
-            am start-foreground-service -n io.kamifg.app/.OverlayService >/dev/null 2>&1
+            if [ "$fg" != "$hud_pkg" ]; then
+                g=$(appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow 2>&1)
+                st=$(am start-foreground-service -n io.kamifg.app/.OverlayService 2>&1 | tail -1)
+                # one line per game start, for the diagnostic log
+                hl=$D/log/hud.txt
+                [ -f $hl ] && [ "$(wc -c < $hl)" -gt 16384 ] && mv -f $hl $hl.old
+                echo "$(date '+%m-%d %T') $fg grant=${g:-ok} now=$(appops get io.kamifg.app SYSTEM_ALERT_WINDOW 2>&1 | head -1) start=$st" >> $hl
+            else
+                am start-foreground-service -n io.kamifg.app/.OverlayService >/dev/null 2>&1
+            fi
             hud_pkg="$fg"
             hud_tick=0
         fi

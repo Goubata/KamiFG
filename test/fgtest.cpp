@@ -23,6 +23,8 @@
 #include "fg.h"
 
 FgConfig g_cfg;
+double g_shimmer = 0;
+int g_shimmer_n = 0;
 int g_kamifg_verbose = 0;
 std::atomic<uint32_t> g_kfg_present_paths[5];  // defined by vk_hooks.cpp on the device
 
@@ -483,19 +485,25 @@ int main(int argc, char **argv) {
             printf("WORST t=%.3f a=%llu b=%llu psnr=%.2f\n", s.t, (unsigned long long)s.a, (unsigned long long)s.b, p);
         }
         worst = std::min(worst, p);
-        ng++;
-        if (ng == 3 || ng == 20) {  // dump a sample for inspection
-            char fn[64];
-            snprintf(fn, sizeof(fn), "gen_%02d.ppm", ng);
-            FILE *f = fopen(fn, "wb");
-            fprintf(f, "P6 %d %d 255\n", W, H * 2);
-            for (int y = 0; y < H * 2; y++)
-                for (int x = 0; x < W; x++) {
-                    const uint8_t *q = y < H ? &s.px[((size_t)y * W + x) * 4] : &gt[((size_t)(y - H) * W + x) * 4];
-                    fwrite(q, 1, 3, f);
-                }
-            fclose(f);
+        // shimmer: how much the error pattern changes between consecutive generated frames of
+        // the same real pair (stable artifacts are far less visible than flickering ones)
+        {
+            static std::vector<int16_t> prev_err;
+            static uint64_t prev_a = 0, prev_b = 0;
+            std::vector<int16_t> err(s.px.size());
+            for (size_t k = 0; k < err.size(); k++) err[k] = (int16_t)s.px[k] - (int16_t)gt[k];
+            if (prev_a == s.a && prev_b == s.b && prev_err.size() == err.size()) {
+                double d = 0;
+                for (size_t k = 0; k < err.size(); k++)
+                    if ((k & 3) != 3) d += abs(err[k] - prev_err[k]);
+                g_shimmer += d / (err.size() * 0.75);
+                g_shimmer_n++;
+            }
+            prev_err.swap(err);
+            prev_a = s.a;
+            prev_b = s.b;
         }
+        ng++;
     }
     // smoothness: content time shown by each output frame should advance evenly
     std::vector<double> cts;
@@ -559,5 +567,7 @@ int main(int argc, char **argv) {
     if (ng)
         printf("RESULT PSNR generated=%.2f dB (worst %.2f)  | repeat=%.2f  blend=%.2f  | HUD=%.2f dB  | gain over blend=%+.2f dB\n",
                sum_g / ng, worst, sum_rep / ng, sum_bl / ng, sum_hud / ng, (sum_g - sum_bl) / ng);
+        printf("RESULT shimmer=%.3f (mean |error change| between consecutive generated frames, lower = steadier, %d pairs)\n",
+               g_shimmer_n ? g_shimmer / g_shimmer_n : 0.0, g_shimmer_n);
     return order_err ? 2 : 0;
 }

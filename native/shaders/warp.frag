@@ -22,7 +22,7 @@ layout(binding = 6) uniform mediump sampler2D Prev;  // a third frame (before A)
 layout(push_constant) uniform P {
     vec2 inv_size;
     float t;
-    int flags;        // 1 gpu, 2 npu, 4 hud protect, 8 scene cut, 16 boundary repair, 32 sharp resample, 64 patch selection, 128 HDR out, 256 sRGB target
+    int flags;        // 1 gpu, 2 npu, 4 hud protect, 8 scene cut, 16 boundary repair, 32 sharp resample, 64 patch selection, 128 HDR out, 256 sRGB target, 512 static lock, 1024 stable selection
     ivec2 gsize;      // GPU flow grid size
     int stats_base;
     float occl;       // occlusion sharpening strength
@@ -39,7 +39,8 @@ layout(push_constant) uniform P {
 mediump vec4 ca_best, cb_best;
 mediump float err_best;
 float wa_hint;  // -1 = use time weights, otherwise weight of A from NPU mask
-vec2 fa_best, fb_best;
+vec2 ua_best, ub_best;  // winner's t-independent vectors: A at p + 2t*ua, B at p + 2(1-t)*ub
+float ts;               // time at which candidates are compared (0.5 = stable across a pair)
 
 // Catmull-Rom (5 bilinear taps): generated frames keep the sharpness of real ones, so
 // the output does not alternate sharp/soft (perceived as shimmer and lost smoothness)
@@ -66,7 +67,8 @@ mediump float diff(mediump vec4 a, mediump vec4 b) {
     return d.r * 0.3 + d.g * 0.55 + d.b * 0.15;
 }
 
-void try_cand(vec2 p, vec2 fa, vec2 fb, float bias, float hint) {
+void try_cand(vec2 p, vec2 ua, vec2 ub, float bias, float hint) {
+    vec2 fa = 2.0 * ts * ua, fb = 2.0 * (1.0 - ts) * ub;
     mediump vec4 a = texture(A, (p + fa) * pc.inv_size);
     mediump vec4 b = texture(B, (p + fb) * pc.inv_size);
     mediump float e = diff(a, b);
@@ -88,8 +90,8 @@ void try_cand(vec2 p, vec2 fa, vec2 fb, float bias, float hint) {
         ca_best = a;
         cb_best = b;
         wa_hint = hint;
-        fa_best = fa;
-        fb_best = fb;
+        ua_best = ua;
+        ub_best = ub;
     }
 }
 
@@ -112,6 +114,10 @@ void synth() {
     wa_hint = -1.0;
 
     // zero motion: exact for static content; slight preference only with HUD protection
+    // 1024: temporally stable selection -- every frame generated between the same two real
+    // frames compares candidates at t = .5, so the chosen motion does not flip from one
+    // generated frame to the next (shimmer); the winner is then sampled at the real t
+    ts = (pc.flags & 1024) != 0 ? 0.5 : t;
     try_cand(p, vec2(0.0), vec2(0.0), (pc.flags & 4) != 0 ? -0.004 : 0.002, -1.0);
 
     // three-frame static-overlay lock: identical at the same place in three frames means a
@@ -133,12 +139,12 @@ void synth() {
             outColor = mix(ca_best, cb_best, t);
             return;
         }
-        try_cand(p, -2.0 * t * c, 2.0 * (1.0 - t) * c, 0.0, -1.0);
+        try_cand(p, -c, c, 0.0, -1.0);
     }
     if ((pc.flags & 2) != 0) {
         vec4 f = texture(npuFlow, p * pc.inv_size);
         float m = texture(npuMask, p * pc.inv_size).r;
-        try_cand(p, 2.0 * t * f.xy, 2.0 * (1.0 - t) * f.zw, -0.001, m);
+        try_cand(p, f.xy, f.zw, -0.001, m);
     }
 
     // motion boundary repair: bilinear flow mixes two motions at object edges; where the
@@ -156,10 +162,10 @@ void synth() {
             // a pure grid vector must be clearly better than the smooth field: the candidate
             // set changes at every cell edge, so near-ties would flip and draw square tiles
             float rb = 0.004 + 0.3 * err_best;
-            try_cand(p, -2.0 * t * c0, 2.0 * (1.0 - t) * c0, rb, -1.0);
-            try_cand(p, -2.0 * t * c1, 2.0 * (1.0 - t) * c1, rb, -1.0);
-            try_cand(p, -2.0 * t * c2, 2.0 * (1.0 - t) * c2, rb, -1.0);
-            try_cand(p, -2.0 * t * c3, 2.0 * (1.0 - t) * c3, rb, -1.0);
+            try_cand(p, -c0, c0, rb, -1.0);
+            try_cand(p, -c1, c1, rb, -1.0);
+            try_cand(p, -c2, c2, rb, -1.0);
+            try_cand(p, -c3, c3, rb, -1.0);
         }
     }
 
@@ -172,11 +178,15 @@ void synth() {
     }
     float k = 1.0 + pc.occl * smoothstep(0.03, 0.15, err_best);
     wb = clamp((wb - 0.5) * k + 0.5, 0.0, 1.0);
+    vec2 fa = 2.0 * t * ua_best, fb = 2.0 * (1.0 - t) * ub_best;
     if ((pc.flags & 32) != 0) {
         // sharp resample of the winner only (bilinear stays for the candidate search);
         // a frame whose weight is negligible is not refetched
-        if (wb < 0.98) ca_best = sample_cr(A, p + fa_best);
-        if (wb > 0.02) cb_best = sample_cr(B, p + fb_best);
+        if (wb < 0.98) ca_best = sample_cr(A, p + fa);
+        if (wb > 0.02) cb_best = sample_cr(B, p + fb);
+    } else if (ts != t) {  // stable selection without the sharp pass: sample the winner at t
+        ca_best = texture(A, (p + fa) * pc.inv_size);
+        cb_best = texture(B, (p + fb) * pc.inv_size);
     }
     outColor = mix(ca_best, cb_best, wb);
 }

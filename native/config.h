@@ -74,6 +74,7 @@ struct FgConfig {
     int32_t hdr_contrast;      // S-curve contrast, 50..150 %
     int32_t hdr_sat;           // saturation, 50..150 %
     int32_t npu_auto;          // 1 = trust check + confidence gate decide when the NPU is used; 0 = always use it
+    int32_t stable_select;     // choose motion once per real pair (less shimmer, slightly less exact per frame)
     char package[128];
     char data_dir[256];
 };
@@ -113,6 +114,7 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->hdr_contrast = 100;
     c->hdr_sat = 100;
     c->npu_auto = 1;
+    c->stable_select = 0;
 }
 
 // Parses "key=value" text into c (unknown keys ignored). Implemented in config.cpp.

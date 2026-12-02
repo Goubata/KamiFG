@@ -431,13 +431,22 @@ NpuFlow *NpuFlow::get(int model_choice, int perf, const char *cache_dir) {
 void NpuFlow::init_thread(int model_choice, int perf, std::string cache_dir) {
     pthread_setname_np(pthread_self(), "kfg-npu-init");
     double t0 = now_ms();
-    bool ok = init(model_choice, perf, cache_dir);
+    bool retry = false;
+    // KAMIFG_NPU_BUNDLED: test hook (device tools) to exercise the bundled-runtime path
+    bool ok = init(model_choice, perf, cache_dir, getenv("KAMIFG_NPU_BUNDLED") != nullptr, &retry);
+    if (!ok && retry) {
+        // some OEM builds ship a QNN that only works for their own system services (vivo:
+        // transport_config rejected); the bundled public runtime opens an unsigned app session
+        LOGI("npu: device QNN refused this app, retrying with the bundled runtime");
+        ok = init(model_choice, perf, cache_dir, true, nullptr);
+    }
     state_ = ok ? 2 : -1;
     if (ok) LOGI("npu: ready %dx%d c%d->c%d in %.0f ms", info_.w, info_.h, info_.cin, info_.cout, now_ms() - t0);
     else LOGW("npu: unavailable, GPU flow only");
 }
 
-bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir) {
+bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir, bool bundled_only,
+                   bool *retry_bundled) {
     Impl *m = new Impl();
     impl_ = m;
 
@@ -463,7 +472,7 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir) {
     loader_dlopen_t ldr = (loader_dlopen_t)dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext");
     if (!ldr) ldr = (loader_dlopen_t)find_linker_symbol("__loader_android_dlopen_ext");
     const void *vendor_caller = nullptr;
-    if (ldr) {
+    if (ldr && !bundled_only) {
         FILE *mf = fopen("/proc/self/maps", "re");
         char line[640];
         while (mf && fgets(line, sizeof(line), mf)) {
@@ -487,11 +496,11 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir) {
     } else if (ldr && vendor_caller) {
         LOGI("npu: vendor-namespace load failed: %s", dlerror());
     }
-    if (!m->h_htp && (m->h_htp = load_sphal("libQnnHtp.so"))) {
+    if (!m->h_htp && !bundled_only && (m->h_htp = load_sphal("libQnnHtp.so"))) {
         m->h_sys = load_sphal("libQnnSystem.so");
         source = "device (sphal)";
     }
-    if (!m->h_htp && (m->h_htp = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL))) {
+    if (!m->h_htp && !bundled_only && (m->h_htp = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL))) {
         m->h_sys = dlopen("libQnnSystem.so", RTLD_NOW | RTLD_LOCAL);
         source = "device (public)";
     }
@@ -554,12 +563,19 @@ bool NpuFlow::init(int model_choice, int perf, const std::string &cache_dir) {
     const auto &s = m->sys->QNN_SYSTEM_INTERFACE_VER_NAME;
 
     q.logCreate(qnn_log, g_kamifg_verbose ? QNN_LOG_LEVEL_INFO : QNN_LOG_LEVEL_WARN, &m->log);
+    const bool device_rt = strcmp(source, "bundled") != 0;
     if (q.backendCreate(m->log, nullptr, &m->backend) != QNN_SUCCESS) {
         LOGW("npu: backendCreate failed");
+        if (device_rt && retry_bundled) *retry_bundled = true;
         return false;
     }
     if (q.deviceCreate && q.deviceCreate(m->log, nullptr, &m->device) != QNN_SUCCESS) {
         LOGW("npu: deviceCreate failed");
+        if (device_rt && retry_bundled) {
+            *retry_bundled = true;
+            if (q.backendFree) q.backendFree(m->backend);
+            m->backend = nullptr;
+        }
         return false;
     }
 

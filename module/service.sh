@@ -34,13 +34,14 @@ chcon -R u:object_r:apk_data_file:s0 "$DST" 2>/dev/null
 # per-app refresh-rate lock daemon
 chmod 0755 "$MODDIR/kamifg-watch.sh"
 pkill -f kamifg-watch.sh 2>/dev/null
-nohup sh "$MODDIR/kamifg-watch.sh" >/dev/null 2>&1 &
+# own session: survives a root manager that kills the boot script's process group
+setsid sh "$MODDIR/kamifg-watch.sh" </dev/null >/dev/null 2>&1 &
 
 # settings app
 (
   while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 3; done
   APK="$MODDIR/KamiFG.apk"
-  APK_VC=23
+  APK_VC=24
   if [ -f "$APK" ]; then
     VC=$(dumpsys package io.kamifg.app 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/')
     if [ -z "$VC" ] || [ "$VC" -lt "$APK_VC" ] 2>/dev/null; then
@@ -57,5 +58,5 @@ nohup sh "$MODDIR/kamifg-watch.sh" >/dev/null 2>&1 &
 (
   L=/data/adb/kamifg/log
   mkdir -p $L
-  logcat -v threadtime -s kamifg:V -f $L/kamifg.log -r 1024 -n 2 >/dev/null 2>&1
-) &
+  exec logcat -v threadtime -s kamifg:V -f $L/kamifg.log -r 1024 -n 2 >/dev/null 2>&1
+) </dev/null >/dev/null 2>&1 &

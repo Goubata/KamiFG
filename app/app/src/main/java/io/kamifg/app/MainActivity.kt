@@ -447,6 +447,11 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
             Text(tr("HDR 設定を初期値に戻す", "Reset HDR settings"))
         }
     }
+    SwitchRow(tr("ちらつき抑制 (動きの選択を固定)", "Anti-shimmer (fixed motion choice)"), c.stableSelect,
+        tr("実フレーム 2 枚の間で生成する全フレームに同じ動きを使い、生成フレーム同士のちらつきを抑えます (1 枚ごとの正確さはわずかに下がります)",
+           "All frames generated between two real frames use the same motion choice, so they do not shimmer against each other (each frame is slightly less exact)")) {
+        onChange(c.copy(stableSelect = it))
+    }
     SwitchRow(tr("目標以上なら素通し", "Pass through above target"), c.passthroughAbove) { onChange(c.copy(passthroughAbove = it)) }
 
     Spacer(Modifier.height(8.dp))
@@ -638,7 +643,7 @@ fun StatusTab(configured: Map<String, Conf>) {
         Spacer(Modifier.height(12.dp))
         Button({
             scope.launch {
-                val ok = withContext(Dispatchers.IO) { Status.saveLog() }
+                val ok = withContext(Dispatchers.IO) { Status.saveLog(Settings.canDrawOverlays(ctx)) }
                 msg = if (ok) tr("/sdcard/Download/kamifg_log.txt に保存しました", "Saved to /sdcard/Download/kamifg_log.txt") else tr("失敗しました", "Failed")
             }
         }) { Text(tr("診断ログを保存", "Save diagnostic log")) }
@@ -669,7 +674,7 @@ object Status {
         return l
     }
 
-    fun saveLog(): Boolean = Root.run(
+    fun saveLog(overlay: Boolean? = null): Boolean = Root.run(
         "{ echo '=== KamiFG diagnostic'; date; getprop ro.product.model; getprop ro.soc.model; uname -a; " +
             "echo '--- module'; cat /data/adb/modules/kamifg/module.prop; ls -la /data/adb/modules/kamifg; " +
             "echo '--- config'; cat /data/adb/kamifg/global.conf; for f in /data/adb/kamifg/apps/*.conf; do echo \"## \$f\"; cat \"\$f\"; done; " +
@@ -679,11 +684,13 @@ object Status {
             "dumpsys SurfaceFlinger 2>/dev/null | grep -m3 -iE 'GLES|Vulkan|driver'; " +
             "dumpsys display 2>/dev/null | grep -m2 -oE 'hdrCapabilities[^}]*}|supportedColorModes[^]]*]'; " +
             "echo '--- hud'; appops get io.kamifg.app SYSTEM_ALERT_WINDOW; appops get io.kamifg.app POST_NOTIFICATION; " +
+            "echo \"overlay permission (app): $overlay\"; echo '(watcher)'; tail -n 8 /data/adb/kamifg/log/hud.txt; " +
+            "p=\$(cat /data/adb/kamifg/.watch.pid 2>/dev/null); echo \"watcher pid \$p: \$(tr '\\0' ' ' < /proc/\$p/cmdline 2>&1)\"; " +
             "ls -la /data/adb/kamifg/hud_off 2>&1; ps -A -o PID,ARGS | grep kamifg-watc[h]; " +
             "dumpsys activity services io.kamifg.app 2>/dev/null | grep -E 'ServiceRecord|isForeground' | head -4; " +
             "dumpsys window windows 2>/dev/null | grep -A3 'Window{.*io.kamifg.app}' | head -8; " +
             "logcat -d 2>/dev/null | grep -iE 'io.kamifg.app' | grep -iE 'denied|not allowed|block|forbid|overlay|fail' | tail -n 20; " +
-            "echo '--- boot log'; cat /data/adb/kamifg/log/kamifg.log* 2>/dev/null | grep -v 'display refresh' | tail -n 400; " +
+            "echo '--- boot log'; cat \$(ls -r /data/adb/kamifg/log/kamifg.log*) 2>/dev/null | grep -v 'display refresh' | tail -n 400; " +
             "for f in /data/adb/kamifg/apps/*.conf; do p=\${f##*/}; p=\${p%.conf}; d=/proc/1/root/data/data/\$p/cache; " +
             "echo \"=== game \$p\"; cat \$d/kamifg_stats 2>/dev/null; echo '--- game log'; " +
             "grep -v 'display refresh' \$d/kamifg_log.txt 2>/dev/null | tail -n 300; " +
@@ -728,6 +735,11 @@ fun ensurePermissions(a: android.app.Activity) {
     val prefs = a.getSharedPreferences("kfg", android.content.Context.MODE_PRIVATE)
     Thread {
         if (!Settings.canDrawOverlays(a)) Root.run("appops set ${a.packageName} SYSTEM_ALERT_WINDOW allow")
+        // the root watcher (refresh lock + HUD start) must be running: restart it if a ROM or
+        // root manager killed it after boot
+        Root.run("p=\$(cat /data/adb/kamifg/.watch.pid 2>/dev/null); grep -q kamifg-watch /proc/\$p/cmdline 2>/dev/null || " +
+            "{ [ -f /data/adb/modules/kamifg/kamifg-watch.sh ] && [ ! -f /data/adb/modules/kamifg/disable ] && " +
+            "setsid sh /data/adb/modules/kamifg/kamifg-watch.sh </dev/null >/dev/null 2>&1 & }")
         // the HUD is on by default; keep the watcher's flag file in step with the switch
         OverlayService.setEnabled(a, OverlayService.enabled(a))
     }.start()

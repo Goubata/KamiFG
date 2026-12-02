@@ -107,6 +107,8 @@ flowchart TB
 - **HDR モード** (アプリごと・オン/オフ): SDR 映像を HDR (HLG / BT.2020) に変換し、起動中だけ画面を HDR 表示に。
   白の明るさ (ペーパーホワイト)・ピーク輝度・ハイライトの伸び・ガンマ・コントラスト (S 字)・彩度を調整可能。
   パネルの対応に合わせて HLG / HDR10 (PQ) を自動選択
+- **ちらつき抑制** (任意): 実フレーム 2 枚の間で生成する全フレームに同じ動きの選択を使い、生成フレーム同士のちらつきを抑える
+- **NPU ランタイムの自動選択**: 端末内蔵の QNN を優先し、アプリからの利用を拒否する機種では同梱の QAIRT で再試行
 - **リフレッシュレート固定** (アプリごと): 起動中だけ画面を指定 Hz に固定し可変リフレッシュを無効化。60/120fps の頭打ちを防止
 - **HUD**: 元の FPS → 補間後の FPS、倍率、生成割合、画面 Hz、NPU/GPU 時間、消費電力 (項目ごとに切替)
 - **設定アプリ**: アプリごとの設定、プリセット、クイック設定タイル、モニター、セルフテスト、起動時のアップデート確認 (ワンタップ更新)。
@@ -160,6 +162,8 @@ flowchart LR
 - **Efficiency**: still-pixel fast path, static-scene skip, confidence-gated NPU, thermal-aware load.
 - **OpenGL ES** (zero-copy AImageReader → Vulkan), per-app **HDR mode** (SDR → HLG/BT.2020),
   (HLG or HDR10/PQ by panel) with paper white, peak, highlight boost, gamma, contrast and saturation controls, per-app **refresh-rate lock** (VRR off), **HUD** with source/output fps and power, in-app updates.
+- Optional **anti-shimmer** (one motion choice per real-frame pair); the NPU runtime falls back to the
+  bundled QAIRT when a device's own QNN refuses app sessions.
 
 Install the release zip with KernelSU/Magisk/APatch and reboot, then pick a game and a preset in
 the KamiFG app. Build: `./build-all.sh`. Logs: `logcat -s kamifg`.

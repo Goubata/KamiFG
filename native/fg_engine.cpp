@@ -1310,6 +1310,11 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
     if (cfg.scene_cut) flags |= 8;
     if (cfg.quality >= FG_Q_BALANCED && s->thermal < 3) flags |= 16;
     if (cfg.hud_protect) flags |= 512;  // three-frame static overlay lock
+    if (cfg.stable_select && cfg.quality >= FG_Q_BALANCED) flags |= 1024;  // temporally stable selection
+#ifdef KAMIFG_HOST_TEST
+    static const bool no_stable = getenv("KAMIFG_TEST_NOSTABLE") != nullptr;
+    if (no_stable) flags &= ~1024;
+#endif
     if (cfg.quality >= FG_Q_QUALITY && s->thermal < 2) flags |= 32;
     if (cfg.quality >= FG_Q_ULTRA && s->thermal < 2) flags |= 64;
     if (cfg.hdr && s->hdr_on == 1) {
