@@ -477,7 +477,7 @@ void present_frame(Bridge *b, AImage *img, int fd) {
     pi.pSwapchains = &b->sc;
     pi.pImageIndices = &idx;
     int64_t ts = 0;
-    if (g_m.getTimestamp && g_m.getTimestamp(img, &ts) == 0 && ts > 0) g_kfg_present_timestamp = ts;
+    if (g_m.getTimestamp && g_m.getTimestamp(img, &ts) == 0 && ts > 0) kfg_tls_set(KFG_TLS_PRESENT_TS, ts);
     v.QueuePresentKHR(b->queue, &pi);  // hooked: frame generation happens here
     for (int j = 0; j < RING; j++) release_slot(b, j, false);
 }
@@ -715,10 +715,14 @@ EGLBoolean hk_destroySurface(EGLDisplay dpy, EGLSurface s) {
     return r;
 }
 
-thread_local int t_interval = 1;
+// swap interval of the calling thread (default 1 when never set)
+int swap_interval() {
+    int64_t v = kfg_tls_get(KFG_TLS_SWAP_INTERVAL);
+    return v == 0 ? 1 : (int)(v - 1000);
+}
 
 EGLBoolean hk_swapInterval(EGLDisplay dpy, EGLint i) {
-    t_interval = i;
+    kfg_tls_set(KFG_TLS_SWAP_INTERVAL, (int64_t)i + 1000);  // offset: 0 means "never set"
     return o_swapInterval(dpy, i);
 }
 
@@ -732,6 +736,7 @@ void after_swap(EGLSurface s) {
         if (it == g_bridges.end()) return;
         b = it->second;
     }
+    const int t_interval = swap_interval();
     if (t_interval <= 0) return;
     int64_t period = b->refresh * t_interval;
     int64_t now = now_ns();

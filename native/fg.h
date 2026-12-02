@@ -191,7 +191,13 @@ bool fg_swapchain_active(FgSwapchain *fs);
 
 // Producer timestamp for the next present on this thread (CLOCK_MONOTONIC ns), used by
 // the GL bridge so pacing follows the game's own swap times. 0 = use the present time.
-extern thread_local int64_t g_kfg_present_timestamp;
+// Per-thread values without C++ thread_local: a dynamically loaded library's thread_local
+// goes through a TLS descriptor resolver that belongs to the dynamic loader, and some
+// Zygisk loaders unmap their own after loading the module (the first access then jumps
+// into freed memory: SEGV_ACCERR). pthread keys are plain libc calls.
+int64_t kfg_tls_get(int slot);
+void kfg_tls_set(int slot, int64_t v);
+enum { KFG_TLS_PRESENT_TS = 0, KFG_TLS_SWAP_INTERVAL = 1, KFG_TLS_COUNT };
 
 // Swapchain create-info adjustment (usage, image count, present mode).
 void fg_adjust_swapchain_info(DeviceData *dd, VkSwapchainCreateInfoKHR *ci);

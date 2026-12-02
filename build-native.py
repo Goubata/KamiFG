@@ -1,3 +1,5 @@
+import sys
+import subprocess
 #!/usr/bin/env python3
 """Builds the KamiFG zygisk library with the host clang + Android NDK sysroot.
 
@@ -71,7 +73,7 @@ run(CC + ['-shared', '-nostdlib++', '-Wl,-z,defs', *[root / 'native' / s for s i
           '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384', '-Wl,--build-id=none',
           '-Wl,-z,now', '-Wl,-z,relro', '-landroid', '-lnativewindow', '-lEGL', '-llog', '-ldl', '-lm',
           '-o', out / 'libkamifg.so'])
-run(['llvm-strip', '--strip-unneeded', out / 'libkamifg.so'])
+shutil.copy(out / 'libkamifg.so', out / 'libkamifg.unstripped.so'); run(['llvm-strip', '--strip-unneeded', out / 'libkamifg.so'])
 
 # self-test library for the settings app (real hooks + engine + a fake game)
 jni = root / 'app/app/src/main/jniLibs/arm64-v8a'
@@ -82,4 +84,10 @@ run(CC + ['-shared', '-nostdlib++', '-Wl,-z,defs', *[root / 'native' / s for s i
           '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384',
           '-landroid', '-lnativewindow', '-lvulkan', '-lEGL', '-lGLESv3', '-llog', '-ldl', '-lm', '-o', jni / 'libkamifg_selftest.so'])
 shutil.copy(jni / 'libkamifg_selftest.so', out / 'libkamifg_selftest.unstripped.so'); run(['llvm-strip', '--strip-unneeded', jni / 'libkamifg_selftest.so'])
+# No TLS relocations: a module's thread_local goes through the loader's TLS descriptor
+# resolver, which some Zygisk loaders unmap after loading (crash on first access).
+for lib in (out / 'libkamifg.so', jni / 'libkamifg_selftest.so'):
+    rel = subprocess.run(['llvm-readelf', '-rW', str(lib)], capture_output=True, text=True).stdout
+    if 'TLS' in rel:
+        sys.exit(f'error: {lib.name} has TLS relocations (thread_local is not allowed in the module)')
 print('ok', out / 'libkamifg.so', (out / 'libkamifg.so').stat().st_size, 'bytes')

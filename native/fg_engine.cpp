@@ -32,7 +32,21 @@
 
 void (*g_kfg_present_observer)(int, uint64_t, uint64_t, float, uint32_t, uint32_t) = nullptr;
 void (*g_kfg_timing_observer)(uint32_t, uint64_t, uint64_t) = nullptr;
-thread_local int64_t g_kfg_present_timestamp = 0;
+namespace {
+pthread_key_t g_tls_key[KFG_TLS_COUNT];
+pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
+void tls_init() {
+    for (auto &k : g_tls_key) pthread_key_create(&k, nullptr);
+}
+} // namespace
+int64_t kfg_tls_get(int slot) {
+    pthread_once(&g_tls_once, tls_init);
+    return (int64_t)(intptr_t)pthread_getspecific(g_tls_key[slot]);
+}
+void kfg_tls_set(int slot, int64_t v) {
+    pthread_once(&g_tls_once, tls_init);
+    pthread_setspecific(g_tls_key[slot], (void *)(intptr_t)v);
+}
 
 namespace {
 
@@ -1919,10 +1933,9 @@ VkResult fg_swapchain_present(FgSwapchain *s, VkQueue app_queue, uint32_t family
     Frame fr;
     fr.seq = ++s->seq;
     fr.t_app = now_ns();
-    if (g_kfg_present_timestamp > 0 && g_kfg_present_timestamp <= fr.t_app &&
-        fr.t_app - g_kfg_present_timestamp < 200000000LL)
-        fr.t_app = g_kfg_present_timestamp;
-    g_kfg_present_timestamp = 0;
+    const int64_t pts = kfg_tls_get(KFG_TLS_PRESENT_TS);
+    if (pts > 0 && pts <= fr.t_app && fr.t_app - pts < 200000000LL) fr.t_app = pts;
+    if (pts) kfg_tls_set(KFG_TLS_PRESENT_TS, 0);
     fr.idx = image_index;
     bool capture = s->capture_on.load() && family == s->dd->family && image_index < s->scimg.size();
 #ifdef KAMIFG_HOST_TEST
