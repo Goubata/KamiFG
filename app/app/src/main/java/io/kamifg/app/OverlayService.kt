@@ -60,7 +60,7 @@ class OverlayService : Service() {
         }
         if (intent?.action == ACTION_RELOAD) {
             view?.let { v -> ui.post { applyStyle(v); placeAgain(v) } }
-            return START_STICKY
+            return START_NOT_STICKY
         }
         I18n.update(this)
         val nm = getSystemService(NotificationManager::class.java)
@@ -68,9 +68,10 @@ class OverlayService : Service() {
         val n = Notification.Builder(this, "overlay").setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle("KamiFG").setContentText(tr("HUD表示中", "HUD on")).build()
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        if (view == null && Settings.canDrawOverlays(this)) show()
-        getSharedPreferences("kfg", MODE_PRIVATE).edit().putBoolean("overlay", true).apply()
-        return START_STICKY
+        if (view == null && Settings.canDrawOverlays(this)) show() else if (view == null) stopSelf()
+        isRunning = true
+        // started by the module while a game with KamiFG is in front; never restarted by the system
+        return START_NOT_STICKY
     }
 
     private lateinit var lp: WindowManager.LayoutParams
@@ -157,6 +158,7 @@ class OverlayService : Service() {
     private var lastStatic = -1L
     private var stillNow = false
     private var genActive = false
+    private var lastLive = System.currentTimeMillis()
 
     private fun render(s: Map<String, String>?, live: Boolean): CharSequence {
         val b = SpannableStringBuilder()
@@ -236,6 +238,8 @@ class OverlayService : Service() {
                 stillNow = lastStatic >= 0 && sk - lastStatic > 20
                 lastStatic = sk
             }
+            if (live) lastLive = System.currentTimeMillis()
+            else if (System.currentTimeMillis() - lastLive > 120000) { ui.post { stopSelf() }; break }  // safety net only
             // shown only while a game is running with KamiFG (fresh stats from the foreground app)
             val text = if (live) render(s, true) else null
             ui.post {
@@ -253,17 +257,26 @@ class OverlayService : Service() {
         view?.let { getSystemService(WindowManager::class.java).removeView(it) }
         view = null
         sh.close()
-        getSharedPreferences("kfg", MODE_PRIVATE).edit().putBoolean("overlay", false).apply()
+        isRunning = false
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_STOP = "io.kamifg.app.STOP_OVERLAY"
         const val ACTION_RELOAD = "io.kamifg.app.RELOAD_OVERLAY"
-        fun start(c: Context) { c.startForegroundService(Intent(c, OverlayService::class.java)) }
-        fun stop(c: Context) { c.startService(Intent(c, OverlayService::class.java).setAction(ACTION_STOP)) }
-        fun reload(c: Context) { if (enabled(c)) c.startService(Intent(c, OverlayService::class.java).setAction(ACTION_RELOAD)) }
-        fun enabled(c: Context) = c.getSharedPreferences("kfg", MODE_PRIVATE).getBoolean("overlay", false)
+        @Volatile var isRunning = false
+        // The HUD is not a resident service: the module's watcher starts it while a game with
+        // KamiFG is in front and stops it when the game leaves. This switch only says whether
+        // it should appear (a flag file the root watcher can read).
+        const val FLAG_OFF = "/data/adb/kamifg/hud_off"  // present = the user switched the HUD off
+        fun stop(c: Context) { if (isRunning) c.startService(Intent(c, OverlayService::class.java).setAction(ACTION_STOP)) }
+        fun reload(c: Context) { if (isRunning) c.startService(Intent(c, OverlayService::class.java).setAction(ACTION_RELOAD)) }
+        fun enabled(c: Context) = c.getSharedPreferences("kfg", MODE_PRIVATE).getBoolean("overlay", true)
+        fun setEnabled(c: Context, on: Boolean) {
+            c.getSharedPreferences("kfg", MODE_PRIVATE).edit().putBoolean("overlay", on).apply()
+            Thread { Root.run(if (on) "rm -f $FLAG_OFF" else "mkdir -p /data/adb/kamifg && touch $FLAG_OFF") }.start()
+            if (!on) stop(c)
+        }
     }
 }
 
@@ -273,15 +286,9 @@ class OverlayTile : TileService() {
     }
 
     override fun onClick() {
-        if (OverlayService.enabled(this)) OverlayService.stop(this)
-        else if (Settings.canDrawOverlays(this)) OverlayService.start(this)
-        qsTile?.apply { state = if (state == Tile.STATE_ACTIVE) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE; updateTile() }
+        val on = !OverlayService.enabled(this)
+        OverlayService.setEnabled(this, on)
+        qsTile?.apply { state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE; updateTile() }
     }
 }
 
-class BootReceiver : android.content.BroadcastReceiver() {
-    override fun onReceive(c: Context, i: Intent) {
-        if (i.action == Intent.ACTION_BOOT_COMPLETED && OverlayService.enabled(c) && Settings.canDrawOverlays(c))
-            OverlayService.start(c)
-    }
-}

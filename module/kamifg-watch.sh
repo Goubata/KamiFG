@@ -58,28 +58,51 @@ apply() {  # $1 = Hz
 # a lock left over by a crash/reboot is undone first
 restore_state
 
+hud_pkg=""
+hud_tick=0
 while true; do
     want=""
+    fg=""
     if grep -q '^enabled=0' $D/global.conf 2>/dev/null; then master=0; else master=1; fi
     for f in $D/apps/*.conf; do
         [ -f "$f" ] || continue
         pkg=${f##*/}; pkg=${pkg%.conf}
-        hz=$(grep -m1 '^refresh_hz=' "$f" | cut -d= -f2); [ -z "$hz" ] && hz=-1
-        [ "$hz" = "0" ] && continue
-        if [ "$hz" = "-1" ]; then
-            [ "$master" = 1 ] && grep -q '^enabled=1' "$f" || continue
-            grep -q '^mode=target' "$f" || continue        # auto/multiplier: the panel max is used anyway
-            hz=$(grep -m1 '^target_fps=' "$f" | cut -d= -f2)
-            [ -z "$hz" ] && continue
-        fi
+        on=0
+        [ "$master" = 1 ] && grep -q '^enabled=1' "$f" && on=1
+        front=0
         for pid in $(pidof "$pkg" 2>/dev/null); do
-            [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] && { want="$pkg:$hz"; break; }
+            [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] && { front=1; break; }
         done
-        [ -n "$want" ] && break
+        [ "$front" = 1 ] || continue
+        [ "$on" = 1 ] && fg="$pkg"
+        hz=$(grep -m1 '^refresh_hz=' "$f" | cut -d= -f2); [ -z "$hz" ] && hz=-1
+        if [ "$hz" = "-1" ]; then
+            hz=""
+            if [ "$on" = 1 ] && grep -q '^mode=target' "$f"; then   # auto/multiplier: the panel max is used anyway
+                hz=$(grep -m1 '^target_fps=' "$f" | cut -d= -f2)
+            fi
+        elif [ "$hz" = "0" ]; then
+            hz=""
+        fi
+        [ -n "$hz" ] && want="$pkg:$hz"
+        break
     done
     if [ "$want" != "$applied" ]; then
         if [ -n "$want" ]; then apply "${want##*:}"; else restore_state; fi
         applied="$want"
+    fi
+    # the settings app's HUD runs only while a game with KamiFG is in front
+    if [ -n "$fg" ] && [ ! -f $D/hud_off ]; then
+        hud_tick=$((hud_tick + 1))
+        # (re)start on entering the game, and every 30 s while it stays in front (harmless if running)
+        if [ "$fg" != "$hud_pkg" ] || [ "$hud_tick" -ge 30 ]; then
+            am start-foreground-service -n io.kamifg.app/.OverlayService >/dev/null 2>&1
+            hud_pkg="$fg"
+            hud_tick=0
+        fi
+    elif [ -n "$hud_pkg" ]; then
+        am stopservice -n io.kamifg.app/.OverlayService >/dev/null 2>&1
+        hud_pkg=""
     fi
     sleep 1
 done

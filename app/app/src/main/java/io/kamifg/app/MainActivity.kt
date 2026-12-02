@@ -493,15 +493,17 @@ fun GlobalTab(global: Conf, onSave: (Conf) -> Unit) {
         Section(tr("HUD (補間状況の表示)", "HUD (frame generation overlay)"),
             tr("元のFPS → 補間後のFPS、倍率、生成割合、画面Hz、NPU/GPU時間をゲームの上に表示します。",
                 "Shows source fps → output fps, multiplier, generated share, panel Hz and NPU/GPU time over the game."))
-        Row {
-            Button({
-                if (!Settings.canDrawOverlays(ctx)) {
+        Column {
+            var hudOn by remember { mutableStateOf(OverlayService.enabled(ctx)) }
+            SwitchRow(tr("HUD を表示する", "Show the HUD"), hudOn,
+                tr("KamiFG を設定したゲームの実行中だけ表示されます (アプリは常駐しません)",
+                   "Appears only while a game set up with KamiFG is running (the app does not stay in the background)")) {
+                hudOn = it
+                OverlayService.setEnabled(ctx, it)
+                if (it && !Settings.canDrawOverlays(ctx))
                     ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                } else OverlayService.start(ctx)
-            }) { Text(tr("表示", "Show")) }
-            Spacer(Modifier.width(8.dp))
-            OutlinedButton({ OverlayService.stop(ctx) }) { Text(tr("非表示", "Hide")) }
+            }
         }
         var hPower by remember { mutableStateOf(Hud.power(ctx)) }
         var hDetail by remember { mutableStateOf(Hud.detail(ctx)) }
@@ -712,9 +714,8 @@ fun ensurePermissions(a: android.app.Activity) {
     val prefs = a.getSharedPreferences("kfg", android.content.Context.MODE_PRIVATE)
     Thread {
         if (!Settings.canDrawOverlays(a)) Root.run("appops set ${a.packageName} SYSTEM_ALERT_WINDOW allow")
-        // first launch: the HUD is on by default
-        if (!prefs.contains("overlay")) prefs.edit().putBoolean("overlay", true).apply()
-        if (OverlayService.enabled(a) && Settings.canDrawOverlays(a)) a.runOnUiThread { OverlayService.start(a) }
+        // the HUD is on by default; keep the watcher's flag file in step with the switch
+        OverlayService.setEnabled(a, OverlayService.enabled(a))
     }.start()
 }
 
@@ -739,7 +740,6 @@ fun PermissionCard() {
                     if (!Settings.canDrawOverlays(ctx))
                         ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    else OverlayService.start(ctx)
                 }.start()
             }) { Text(tr("許可する", "Allow")) }
         }
