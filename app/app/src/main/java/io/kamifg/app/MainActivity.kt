@@ -466,6 +466,11 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
                 Conf.NpuPerf.BURST -> tr("最大", "Burst")
             }
         }) { onChange(c.copy(npuPerf = it)) }
+        SwitchRow(tr("NPU / GPU を自動で切り替える", "Choose NPU / GPU automatically"), c.npuAuto,
+            tr("オン: 起動時に NPU の精度を確かめ、GPU の方が正確なら NPU を使わない (省電力)。GPU だけで十分な場面でも NPU を休ませる。オフ: 常に NPU も使う",
+               "On: the NPU is checked at start and left unused when the GPU is more accurate, and rests when the GPU alone is enough. Off: the NPU is always used")) {
+            onChange(c.copy(npuAuto = it))
+        }
         Section(tr("表示", "Presentation"))
         Text(tr("追加スワップチェーン画像: ${c.extraImages}", "Extra swapchain images: ${c.extraImages}"))
         Slider(c.extraImages.toFloat(), { onChange(c.copy(extraImages = it.toInt())) }, valueRange = 2f..4f, steps = 1)
@@ -673,6 +678,11 @@ object Status {
             "getprop ro.hardware.vulkan; getprop ro.hardware.egl; ls /data/adb/modules; " +
             "dumpsys SurfaceFlinger 2>/dev/null | grep -m3 -iE 'GLES|Vulkan|driver'; " +
             "dumpsys display 2>/dev/null | grep -m2 -oE 'hdrCapabilities[^}]*}|supportedColorModes[^]]*]'; " +
+            "echo '--- hud'; appops get io.kamifg.app SYSTEM_ALERT_WINDOW; appops get io.kamifg.app POST_NOTIFICATION; " +
+            "ls -la /data/adb/kamifg/hud_off 2>&1; ps -A -o PID,ARGS | grep kamifg-watc[h]; " +
+            "dumpsys activity services io.kamifg.app 2>/dev/null | grep -E 'ServiceRecord|isForeground' | head -4; " +
+            "dumpsys window windows 2>/dev/null | grep -A3 'Window{.*io.kamifg.app}' | head -8; " +
+            "logcat -d 2>/dev/null | grep -iE 'io.kamifg.app' | grep -iE 'denied|not allowed|block|forbid|overlay|fail' | tail -n 20; " +
             "echo '--- boot log'; cat /data/adb/kamifg/log/kamifg.log* 2>/dev/null | grep -v 'display refresh' | tail -n 400; " +
             "for f in /data/adb/kamifg/apps/*.conf; do p=\${f##*/}; p=\${p%.conf}; d=/proc/1/root/data/data/\$p/cache; " +
             "echo \"=== game \$p\"; cat \$d/kamifg_stats 2>/dev/null; echo '--- game log'; " +

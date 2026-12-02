@@ -6,6 +6,7 @@
 // never wait for the NPU.
 #include "npu.h"
 
+
 #include <android/dlext.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -31,6 +32,7 @@
 #include "System/QnnSystemDlc.h"
 #include "System/QnnSystemInterface.h"
 #include "config.h"
+extern FgConfig g_cfg;
 #include "log.h"
 
 namespace {
@@ -797,6 +799,12 @@ static inline float h2f(uint16_t h) {
 void NpuFlow::calibrate(const uint8_t *in, const uint8_t *out) {
     if (calibrated_.load() || !ready()) return;
     std::lock_guard<std::mutex> lk(cal_mu_);
+    if (!g_cfg.npu_auto) {  // automatic choice switched off by the user: always use the NPU
+        trusted_ = true;
+        calibrated_ = true;
+        LOGI("npu: automatic NPU/GPU choice off -> NPU flow always active");
+        return;
+    }
     const int w = info_.w, h = info_.h, ow = info_.ow, oh = info_.oh;
     const float sx = (float)w / ow, sy = (float)h / oh;
     const uint16_t *o16 = (const uint16_t *)out;

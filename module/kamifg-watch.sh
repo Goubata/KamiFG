@@ -10,6 +10,16 @@ D=/data/adb/kamifg
 SAVE=$D/.refresh_saved
 applied=""
 
+# one watcher only: two would undo each other's lock/restore
+PIDF=$D/.watch.pid
+if [ -f "$PIDF" ]; then
+    old_pid=$(cat "$PIDF" 2>/dev/null)
+    if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && grep -q "${0##*/}" "/proc/$old_pid/cmdline" 2>/dev/null; then
+        exit 0
+    fi
+fi
+echo $$ > "$PIDF"
+
 mode_for() {  # $1 = Hz -> display mode id at the current resolution
     cur_w=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 -o 'activeMode={id=[0-9]*, hwcId=[0-9]*, resolution=[0-9]*' | sed 's/.*resolution=//')
     dumpsys display 2>/dev/null | grep -o 'DisplayMode{id=[0-9]*, width=[0-9]*, height=[0-9]*[^}]*peakRefreshRate=[0-9.]*' |
@@ -34,6 +44,7 @@ restore_state() {
     [ -f "$SAVE" ] || return
     min=$(grep '^min=' "$SAVE" | cut -d= -f2)
     peak=$(grep '^peak=' "$SAVE" | cut -d= -f2)
+    r_min="$min"; r_peak="$peak"; verify=6   # checked again over the next seconds
     # release the forced display mode (an invalid id clears SurfaceFlinger's override):
     # forcing the old mode again would keep variable refresh disabled
     service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
@@ -49,6 +60,7 @@ restore_state() {
 
 apply() {  # $1 = Hz
     save_state
+    locked_hz="$1"
     settings put system min_refresh_rate "$1.0"
     settings put system peak_refresh_rate "$1.0"
     id=$(mode_for "$1")
@@ -103,6 +115,18 @@ while true; do
     elif [ -n "$hud_pkg" ]; then
         am stopservice -n io.kamifg.app/.OverlayService >/dev/null 2>&1
         hud_pkg=""
+    fi
+    # after a restore: make sure the display policy really left the locked rate
+    if [ -z "$want" ] && [ "${verify:-0}" -gt 0 ]; then
+        verify=$((verify - 1))
+        lo=$(dumpsys SurfaceFlinger 2>/dev/null | grep -m1 -o 'primaryRanges={physical=\[[0-9.]*' | sed 's/.*\[//')
+        lo=${lo%%.*}
+        if [ -n "$lo" ] && [ -n "$locked_hz" ] && [ "$lo" = "$locked_hz" ] && [ "${r_min%%.*}" != "$locked_hz" ]; then
+            service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
+            if [ -n "$r_min" ] && [ "$r_min" != "null" ]; then settings put system min_refresh_rate "$r_min"; else settings delete system min_refresh_rate; fi
+            settings put system peak_refresh_rate 60
+            if [ -n "$r_peak" ] && [ "$r_peak" != "null" ]; then settings put system peak_refresh_rate "$r_peak"; else settings delete system peak_refresh_rate; fi
+        fi
     fi
     sleep 1
 done

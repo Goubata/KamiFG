@@ -40,7 +40,7 @@ nohup sh "$MODDIR/kamifg-watch.sh" >/dev/null 2>&1 &
 (
   while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 3; done
   APK="$MODDIR/KamiFG.apk"
-  APK_VC=19
+  APK_VC=20
   if [ -f "$APK" ]; then
     VC=$(dumpsys package io.kamifg.app 2>/dev/null | grep -m1 'versionCode=' | sed 's/.*versionCode=\([0-9]*\).*/\1/')
     if [ -z "$VC" ] || [ "$VC" -lt "$APK_VC" ] 2>/dev/null; then

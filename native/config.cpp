@@ -63,6 +63,7 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "hdr_gamma")) c->hdr_gamma = !strcmp(v, "srgb") ? 0 : (int)(atof(v) * (strchr(v, '.') ? 100 : 1));
     else if (!strcmp(k, "hdr_contrast")) c->hdr_contrast = atoi(v);
     else if (!strcmp(k, "hdr_sat")) c->hdr_sat = atoi(v);
+    else if (!strcmp(k, "npu_auto")) c->npu_auto = parse_bool(v);
 }
 
 char *trim(char *s) {

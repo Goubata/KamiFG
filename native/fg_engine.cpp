@@ -1022,7 +1022,7 @@ void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
     // confidence gate: when the GPU search explained the previous pair almost perfectly
     // there is nothing for the NPU to correct -- skip it (power), but keep every 4th pair
     // so the feedback loop and the trust statistics stay fresh
-    if (npu_job && s->npu->calibrated() && (b.seq & 3) != 0) {
+    if (npu_job && s->cfg.npu_auto && s->npu->calibrated() && (b.seq & 3) != 0) {
         double raw = 0, zero = 0;
         if (pair_stats(s, a, &raw, &zero, nullptr) && raw < 0.004 && raw < zero * 0.35) {
             npu_job = false;

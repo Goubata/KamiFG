@@ -21,6 +21,7 @@ data class Conf(
     val displayTiming: Boolean = true,
     val latencyMarginUs: Int = 1500,
     val npuPerf: NpuPerf = NpuPerf.BALANCED,
+    val npuAuto: Boolean = true,  // automatic NPU/GPU choice (trust check + confidence gate)
     val npuModel: Int = 0,
     val forceFifo: Boolean = true,
     val extraImages: Int = 3,
@@ -59,6 +60,7 @@ data class Conf(
         append("display_timing=").append(b(displayTiming)).append('\n')
         append("latency_margin_us=").append(latencyMarginUs).append('\n')
         append("npu_perf=").append(npuPerf.key).append('\n')
+        append("npu_auto=").append(b(npuAuto)).append('\n')
         append("npu_model=").append(npuModel).append('\n')
         append("force_fifo=").append(b(forceFifo)).append('\n')
         append("extra_images=").append(extraImages).append('\n')
@@ -114,6 +116,7 @@ data class Conf(
                     "display_timing" -> c.copy(displayTiming = bool)
                     "latency_margin_us" -> c.copy(latencyMarginUs = (n ?: c.latencyMarginUs).coerceIn(0, 20000))
                     "npu_perf" -> c.copy(npuPerf = NpuPerf.entries.firstOrNull { it.key == v } ?: c.npuPerf)
+                    "npu_auto" -> c.copy(npuAuto = bool)
                     "npu_model" -> c.copy(npuModel = (n ?: c.npuModel).coerceIn(0, 3))
                     "force_fifo" -> c.copy(forceFifo = bool)
                     "extra_images" -> c.copy(extraImages = (n ?: c.extraImages).coerceIn(2, 4))
