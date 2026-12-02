@@ -17,6 +17,8 @@ namespace {
 constexpr uint32_t kBtiC = 0xd503245f;
 constexpr uint32_t kBtiJ = 0xd503249f;
 constexpr uint32_t kBtiJC = 0xd50324df;
+constexpr uint32_t kPaciasp = 0xd503233f;
+constexpr uint32_t kPacibsp = 0xd503237f;
 
 std::mutex g_mu;
 
@@ -348,9 +350,17 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
     if (!target) return false;
     uint32_t *code = (uint32_t *)target;
 
-    // Keep a leading landing pad (BTI / PACIASP) in place: hook the next instruction.
+    // Keep a leading BTI in place: hook the next instruction. A leading PACIASP/PACIBSP is
+    // also an implicit landing pad, but it signs LR, so it cannot stay in front of the
+    // replacement: swap it for BTI c and run it at the start of the trampoline instead.
+    // Patching over it with a plain B makes indirect calls fault with SIGILL on BTI pages.
     uintptr_t patch = target;
+    uint32_t pac = 0;
     if (code[0] == kBtiC || code[0] == kBtiJC || code[0] == kBtiJ) patch = target + 4;
+    else if (code[0] == kPaciasp || code[0] == kPacibsp) {
+        pac = code[0];
+        patch = target + 4;
+    }
 
     // Trampoline: [relocated instruction(s)] + jump back. Code is written through the
     // writable view and runs from the executable one (position independent).
@@ -365,6 +375,7 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
         // The original landing pad is executed by our callers? No: callers of the
         // trampoline come from our code via BLR, so a BTI c is what we need first.
         e.w(kBtiC);
+        if (pac) e.w(pac);
     }
     auto flush_tramp = [&] {
         size_t len = (size_t)((uint8_t *)e.p - tc.w);
@@ -386,10 +397,10 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
         __builtin___clear_cache((char *)isl.x, (char *)isl.x + 16);
 
         int64_t off = (int64_t)((uintptr_t)isl.x - patch);
-        uint32_t b = 0x14000000u | (uint32_t)((off >> 2) & 0x03ffffffu);
+        uint32_t b[2] = {kBtiC, 0x14000000u | (uint32_t)((off >> 2) & 0x03ffffffu)};
         *orig = (void *)tramp;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (!write_code((void *)patch, &b, 4)) {
+        if (!(pac ? write_code((void *)target, b, 8) : write_code((void *)patch, &b[1], 4))) {
             LOGE("hook %p: cannot write code (errno %d)", (void *)patch, errno);
             return false;
         }
@@ -413,12 +424,12 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
     }
     e.jump_abs(patch + 16);
     flush_tramp();
-    uint32_t far[4];
-    Emitter fe{far};
+    uint32_t far[5] = {kBtiC};
+    Emitter fe{far + 1};
     fe.jump_abs_br((uint64_t)replacement);
     *orig = tramp;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!write_code((void *)patch, far, 16)) return false;
+    if (!(pac ? write_code((void *)target, far, 20) : write_code((void *)patch, far + 1, 16))) return false;
     if (!page_is_exec(patch)) LOGE("hook %p: patched page is not executable", (void *)patch);
     return true;
 }
