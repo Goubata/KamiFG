@@ -196,8 +196,36 @@ void kfg_log(int prio, const char *fmt, ...) {
 #include <unwind.h>
 
 namespace {
-struct sigaction g_old_act[32];
-std::atomic<int> g_in_crash{0};
+std::atomic<int> g_crash_logged{0};
+
+// the mapping that contains a (from /proc/self/maps)
+void map_of(uintptr_t a, char *out, size_t n) {
+    out[0] = 0;
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        uintptr_t s = 0, e = 0;
+        if (sscanf(line, "%lx-%lx", &s, &e) == 2 && a >= s && a < e) {
+            size_t l = strlen(line);
+            if (l && line[l - 1] == '\n') line[l - 1] = 0;
+            snprintf(out, n, "%s (+0x%lx)", line, (unsigned long)(a - s));
+            break;
+        }
+    }
+    fclose(f);
+}
+
+bool in_runtime(uintptr_t pc) {  // ART-managed code: its own faults (null checks, stack checks)
+    Dl_info di{};
+    if (!dladdr((void *)pc, &di) || !di.dli_fname) {
+        char m[600];
+        map_of(pc, m, sizeof(m));
+        return strstr(m, "jit-cache") || strstr(m, "jit-zygote") || strstr(m, ".oat") || strstr(m, ".odex");
+    }
+    const char *n = di.dli_fname;
+    return strstr(n, "libart.so") || strstr(n, ".oat") || strstr(n, ".odex") || strstr(n, "boot");
+}
 
 void log_pc(const char *what, uintptr_t pc) {
     Dl_info di{};
@@ -206,7 +234,9 @@ void log_pc(const char *what, uintptr_t pc) {
         kfg_log(ANDROID_LOG_ERROR, "crash:   %s %s+0x%lx %s", what, b ? b + 1 : di.dli_fname,
                 (unsigned long)(pc - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "");
     } else {
-        kfg_log(ANDROID_LOG_ERROR, "crash:   %s 0x%lx", what, (unsigned long)pc);
+        char m[600];
+        map_of(pc, m, sizeof(m));
+        kfg_log(ANDROID_LOG_ERROR, "crash:   %s 0x%lx in %s", what, (unsigned long)pc, m[0] ? m : "(unmapped)");
     }
 }
 
@@ -218,33 +248,60 @@ _Unwind_Reason_Code bt_cb(struct _Unwind_Context *ctx, void *arg) {
     return ++b->n >= 24 ? _URC_END_OF_STACK : _URC_NO_REASON;
 }
 
-void on_fatal(int sig, siginfo_t *si, void *uc_) {
-    if (g_in_crash.exchange(1) == 0) {
-        auto *uc = (ucontext_t *)uc_;
+// Called by libsigchain after ART's own handlers declined the signal (so ART's implicit
+// null/stack checks never reach us). We only record and return false: the signal then
+// continues to the app's handlers and debuggerd exactly as without KamiFG.
+bool on_fatal(int sig, siginfo_t *si, void *uc_) {
+    auto *uc = (ucontext_t *)uc_;
+    uintptr_t pc = 0, lr = 0;
+#if defined(__aarch64__)
+    if (uc) {
+        pc = (uintptr_t)uc->uc_mcontext.pc;
+        lr = (uintptr_t)uc->uc_mcontext.regs[30];
+    }
+#endif
+    bool runtime_fault = sig == SIGSEGV && si && (uintptr_t)si->si_addr < 0x10000 && in_runtime(pc);
+    if (!runtime_fault && g_crash_logged.fetch_add(1) < 3) {
         kfg_log(ANDROID_LOG_ERROR, "crash: signal %d code %d addr %p tid %d", sig, si ? si->si_code : 0,
                 si ? si->si_addr : nullptr, (int)gettid());
+        log_pc("pc", pc);
+        log_pc("lr", lr);
 #if defined(__aarch64__)
         if (uc) {
-            log_pc("pc", (uintptr_t)uc->uc_mcontext.pc);
-            log_pc("lr", (uintptr_t)uc->uc_mcontext.regs[30]);
+            const auto &r = uc->uc_mcontext.regs;
+            for (int k = 0; k < 31; k += 4)
+                kfg_log(ANDROID_LOG_ERROR, "crash:   x%-2d %016llx %016llx %016llx %016llx", k,
+                        (unsigned long long)r[k], (unsigned long long)(k + 1 < 31 ? r[k + 1] : 0),
+                        (unsigned long long)(k + 2 < 31 ? r[k + 2] : 0), (unsigned long long)(k + 3 < 31 ? r[k + 3] : 0));
         }
 #endif
         Bt b{0};
         _Unwind_Backtrace(bt_cb, &b);
     }
-    // hand over: restore the previous action and return, the fault repeats into it
-    sigaction(sig, &g_old_act[sig], nullptr);
-    if (sig == SIGABRT) raise(sig);
+    return false;
 }
 } // namespace
 
 void kfg_install_crash_log() {
-    const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    // libsigchain's special-handler API (what ART itself uses); without it nothing is
+    // installed -- a plain sigaction() could disturb ART's signal handling
+    struct SigchainAction {
+        bool (*sc_sigaction)(int, siginfo_t *, void *);
+        sigset_t sc_mask;
+        uint64_t sc_flags;
+    };
+    typedef void (*PFN_add)(int, SigchainAction *);
+    auto add = (PFN_add)dlsym(RTLD_DEFAULT, "AddSpecialSignalHandlerFn");
+    if (!add) {
+        kfg_log(ANDROID_LOG_INFO, "crash record unavailable (no libsigchain)");
+        return;
+    }
+    const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
     for (int sig : sigs) {
-        struct sigaction sa{};
-        sa.sa_sigaction = on_fatal;
-        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-        sigemptyset(&sa.sa_mask);
-        sigaction(sig, &sa, &g_old_act[sig]);
+        SigchainAction a{};
+        a.sc_sigaction = on_fatal;
+        sigemptyset(&a.sc_mask);
+        a.sc_flags = 0;
+        add(sig, &a);
     }
 }

@@ -61,6 +61,7 @@ bool map_code(uintptr_t hint, size_t sz, Region *r) {
                 if (w != MAP_FAILED && page_is_exec((uintptr_t)x)) {
                     close(fd);
                     *r = {(uint8_t *)x, (uint8_t *)w, sz, 0};
+                    LOGI("hook: code region %p-%p (memfd)", x, (void *)((uintptr_t)x + sz));
                     return true;
                 }
                 if (w != MAP_FAILED) munmap(w, sz);
@@ -80,6 +81,7 @@ bool map_code(uintptr_t hint, size_t sz, Region *r) {
         return false;
     }
     *r = {(uint8_t *)p, (uint8_t *)p, sz, 0};
+    LOGI("hook: code region %p-%p (rwx fallback)", p, (void *)((uintptr_t)p + sz));
     return true;
 }
 
@@ -392,6 +394,8 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
             return false;
         }
         if (!page_is_exec(patch)) LOGE("hook %p: patched page is not executable", (void *)patch);
+        LOGI("hook: %p [%08x %08x] -> island %p tramp %p", (void *)patch, ins, ((const uint32_t *)patch)[1],
+             (void *)isl.x, (void *)tramp);
         return true;
     }
 
