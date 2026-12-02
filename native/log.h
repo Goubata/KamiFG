@@ -12,3 +12,6 @@ void kfg_log(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)
 #define LOGW(...) kfg_log(ANDROID_LOG_WARN, __VA_ARGS__)
 #define LOGE(...) kfg_log(ANDROID_LOG_ERROR, __VA_ARGS__)
 #define LOGD(...) do { if (g_kamifg_verbose) kfg_log(ANDROID_LOG_DEBUG, __VA_ARGS__); } while (0)
+
+// Logs fatal signals (module + offset backtrace) to the log file, then chains on.
+void kfg_install_crash_log();

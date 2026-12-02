@@ -19,6 +19,8 @@
 
 // Vulkan instances created by the application itself (see fg.h)
 std::atomic<int> g_kfg_app_vk_instances{0};
+// present paths: total, unknown queue, unknown swapchain / no FG, FG inactive, several swapchains
+std::atomic<uint32_t> g_kfg_present_paths[5];
 
 namespace {
 
@@ -446,9 +448,19 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(VkDevice dev, const VkAcq
     });
 }
 
+void note_path(int k, const char *what, VkQueue q, const VkPresentInfoKHR *pi) {
+    if (g_kfg_present_paths[k]++ == 0)
+        LOGW("vk: present not handled (%s): queue %p swapchains %u first %p", what, (void *)q, pi->swapchainCount,
+             pi->swapchainCount ? (void *)pi->pSwapchains[0] : nullptr);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) {
+    g_kfg_present_paths[0]++;
     QueueInfo qi;
-    if (!queue_info(q, &qi)) return o_QueuePresentKHR(q, pi);
+    if (!queue_info(q, &qi)) {
+        note_path(1, "unknown queue", q, pi);
+        return o_QueuePresentKHR(q, pi);
+    }
     DeviceData *dd = qi.dd;
 
     // collect fences of VK_EXT_swapchain_maintenance1 (signalled by us below)
@@ -470,6 +482,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueuePresentKHR(VkQueue q, const VkPresentInfo
             }
             return r;
         }
+        if (!sc_info(pi->pSwapchains[0], &si) || !si.fs) note_path(2, "swapchain without FG", q, pi);
+        else note_path(3, "FG inactive", q, pi);
+    } else {
+        note_path(4, "several swapchains", q, pi);
     }
     // not ours (or several swapchains at once): forward, serialised with our pacers
     std::vector<FgSwapchain *> locked;

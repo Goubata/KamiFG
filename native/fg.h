@@ -137,6 +137,7 @@ struct FgSwapchain;
 
 // Vulkan instances created by the application itself (not HWUI, not the GL bridge)
 extern std::atomic<int> g_kfg_app_vk_instances;
+extern std::atomic<uint32_t> g_kfg_present_paths[5];
 // the GL bridge releases a window the game is about to use with Vulkan
 void kfg_gl_yield_window(ANativeWindow *win);
 

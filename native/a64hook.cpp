@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "log.h"
@@ -18,34 +19,91 @@ constexpr uint32_t kBtiJC = 0xd50324df;
 
 std::mutex g_mu;
 
-// ---------------------------------------------------------------- code arena
-struct Arena {
-    uint8_t *base = nullptr;
+// ---------------------------------------------------------------- code memory
+// W^X-safe code pages: a memfd mapped twice, read+execute where the code runs and
+// read+write elsewhere for writing it (like ART's JIT cache). Some systems refuse or
+// silently neuter anonymous RWX pages -- jumping there faults with SEGV_ACCERR. Plain RWX
+// is only a fallback, and every page is checked to really be executable before use.
+struct Region {
+    uint8_t *x = nullptr;  // executable view
+    uint8_t *w = nullptr;  // writable view (== x for the RWX fallback)
     size_t size = 0, used = 0;
 };
-Arena g_far;  // trampolines (anywhere)
 
-void *alloc_far(size_t n) {
-    n = (n + 15) & ~size_t(15);
-    if (!g_far.base || g_far.used + n > g_far.size) {
-        size_t sz = 16384;
-        void *p = mmap(nullptr, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return nullptr;
-        g_far.base = (uint8_t *)p;
-        g_far.size = sz;
-        g_far.used = 0;
+bool page_is_exec(uintptr_t a) {
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (!f) return false;
+    char line[512];
+    bool ok = false;
+    while (fgets(line, sizeof(line), f)) {
+        uintptr_t s = 0, e = 0;
+        char perm[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &s, &e, perm) != 3) continue;
+        if (a >= s && a < e) {
+            ok = perm[2] == 'x';
+            break;
+        }
     }
-    void *r = g_far.base + g_far.used;
+    fclose(f);
+    return ok;
+}
+
+// hint == 0: anywhere; otherwise exactly there (MAP_FIXED_NOREPLACE semantics)
+bool map_code(uintptr_t hint, size_t sz, Region *r) {
+    int fd = (int)syscall(__NR_memfd_create, "kfg-code", 1u /* MFD_CLOEXEC */);
+    if (fd >= 0) {
+        if (ftruncate(fd, (off_t)sz) == 0) {
+            int fl = MAP_SHARED | (hint ? MAP_FIXED_NOREPLACE : 0);
+            void *x = mmap((void *)hint, sz, PROT_READ | PROT_EXEC, fl, fd, 0);
+            if (x != MAP_FAILED && (!hint || (uintptr_t)x == hint)) {
+                void *w = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (w != MAP_FAILED && page_is_exec((uintptr_t)x)) {
+                    close(fd);
+                    *r = {(uint8_t *)x, (uint8_t *)w, sz, 0};
+                    return true;
+                }
+                if (w != MAP_FAILED) munmap(w, sz);
+            }
+            if (x != MAP_FAILED) munmap(x, sz);
+        }
+        close(fd);
+    }
+    int fl = MAP_PRIVATE | MAP_ANONYMOUS | (hint ? MAP_FIXED_NOREPLACE : 0);
+    void *p = mmap((void *)hint, sz, PROT_READ | PROT_WRITE | PROT_EXEC, fl, -1, 0);
+    if (p == MAP_FAILED || (hint && (uintptr_t)p != hint)) {
+        if (p != MAP_FAILED) munmap(p, sz);
+        return false;
+    }
+    if (!page_is_exec((uintptr_t)p)) {
+        munmap(p, sz);
+        return false;
+    }
+    *r = {(uint8_t *)p, (uint8_t *)p, sz, 0};
+    return true;
+}
+
+struct Code {
+    uint8_t *x = nullptr, *w = nullptr;
+};
+
+Region g_far;  // trampolines (anywhere)
+bool g_far_failed = false;
+
+Code alloc_far(size_t n) {
+    n = (n + 15) & ~size_t(15);
+    if (!g_far.x || g_far.used + n > g_far.size) {
+        if (g_far_failed || !map_code(0, 16384, &g_far)) {
+            g_far_failed = true;
+            return {};
+        }
+    }
+    Code c{g_far.x + g_far.used, g_far.w + g_far.used};
     g_far.used += n;
-    return r;
+    return c;
 }
 
 // One page per near island region; islands are 16 bytes.
-struct NearPage {
-    uint8_t *base;
-    size_t used;
-};
-NearPage g_near[32];
+Region g_near[32];
 int g_near_count = 0;
 
 bool in_b_range(uintptr_t from, uintptr_t to) {
@@ -53,19 +111,19 @@ bool in_b_range(uintptr_t from, uintptr_t to) {
     return d >= -(intptr_t)(128u << 20) + 4096 && d < (intptr_t)(128u << 20) - 4096;
 }
 
-void *alloc_near(uintptr_t pc, size_t n) {
+Code alloc_near(uintptr_t pc, size_t n) {
     for (int i = 0; i < g_near_count; i++) {
-        NearPage &p = g_near[i];
-        if (p.used + n <= 4096 && in_b_range(pc, (uintptr_t)p.base) && in_b_range(pc, (uintptr_t)p.base + 4096)) {
-            void *r = p.base + p.used;
+        Region &p = g_near[i];
+        if (p.used + n <= p.size && in_b_range(pc, (uintptr_t)p.x) && in_b_range(pc, (uintptr_t)p.x + p.size)) {
+            Code c{p.x + p.used, p.w + p.used};
             p.used += n;
-            return r;
+            return c;
         }
     }
-    if (g_near_count >= 32) return nullptr;
+    if (g_near_count >= 32) return {};
     // Find a free gap in /proc/self/maps within range.
     FILE *f = fopen("/proc/self/maps", "re");
-    if (!f) return nullptr;
+    if (!f) return {};
     uintptr_t prev_end = 0;
     uintptr_t cand = 0;
     char line[512];
@@ -87,19 +145,12 @@ void *alloc_near(uintptr_t pc, size_t n) {
         prev_end = e;
     }
     fclose(f);
-    if (!cand) return nullptr;
-    void *p = mmap((void *)cand, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p == MAP_FAILED) {
-        p = mmap((void *)cand, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return nullptr;
-        if (!in_b_range(pc, (uintptr_t)p)) {
-            munmap(p, 4096);
-            return nullptr;
-        }
-    }
-    g_near[g_near_count++] = {(uint8_t *)p, n};
-    return p;
+    if (!cand) return {};
+    Region r;
+    if (!map_code(cand, 4096, &r)) return {};
+    r.used = n;
+    g_near[g_near_count++] = r;
+    return {r.x, r.w};
 }
 
 // ---------------------------------------------------------------- emit helpers
@@ -261,33 +312,42 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
     uintptr_t patch = target;
     if (code[0] == kBtiC || code[0] == kBtiJC || code[0] == kBtiJ) patch = target + 4;
 
-    // Trampoline: [relocated instruction(s)] + jump back.
-    uint32_t *tramp = (uint32_t *)alloc_far(128);
-    if (!tramp) return false;
-    Emitter e{tramp};
+    // Trampoline: [relocated instruction(s)] + jump back. Code is written through the
+    // writable view and runs from the executable one (position independent).
+    Code tc = alloc_far(128);
+    if (!tc.x) {
+        LOGE("hook %p: no executable memory for a trampoline", (void *)patch);
+        return false;
+    }
+    uint32_t *tramp = (uint32_t *)tc.x;
+    Emitter e{(uint32_t *)tc.w};
     if (patch != target) {
         // The original landing pad is executed by our callers? No: callers of the
         // trampoline come from our code via BLR, so a BTI c is what we need first.
         e.w(kBtiC);
     }
+    auto flush_tramp = [&] {
+        size_t len = (size_t)((uint8_t *)e.p - tc.w);
+        __builtin___clear_cache((char *)tc.x, (char *)tc.x + len);
+    };
 
-    void *island = alloc_near(patch, 16);
-    if (island) {
+    Code isl = alloc_near(patch, 16);
+    if (isl.x) {
         uint32_t ins = *(const uint32_t *)patch;
         if (!relocate(e, ins, patch)) {
             LOGW("hook %p: unsupported first instruction %08x", (void *)patch, ins);
             return false;
         }
         e.jump_abs(patch + 4);
-        __builtin___clear_cache((char *)tramp, (char *)e.p);
+        flush_tramp();
 
-        Emitter ie{(uint32_t *)island};
+        Emitter ie{(uint32_t *)isl.w};
         ie.jump_abs_br((uint64_t)replacement);
-        __builtin___clear_cache((char *)island, (char *)island + 16);
+        __builtin___clear_cache((char *)isl.x, (char *)isl.x + 16);
 
-        int64_t off = (int64_t)((uintptr_t)island - patch);
+        int64_t off = (int64_t)((uintptr_t)isl.x - patch);
         uint32_t b = 0x14000000u | (uint32_t)((off >> 2) & 0x03ffffffu);
-        *orig = (patch != target) ? (void *)tramp : (void *)tramp;
+        *orig = (void *)tramp;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (!write_code((void *)patch, &b, 4)) {
             LOGE("hook %p: cannot write code (errno %d)", (void *)patch, errno);
@@ -309,7 +369,7 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
         if (!relocate(e, ins, patch + 4 * i)) return false;
     }
     e.jump_abs(patch + 16);
-    __builtin___clear_cache((char *)tramp, (char *)e.p);
+    flush_tramp();
     uint32_t far[4];
     Emitter fe{far};
     fe.jump_abs_br((uint64_t)replacement);

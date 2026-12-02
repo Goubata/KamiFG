@@ -24,6 +24,7 @@
 
 FgConfig g_cfg;
 int g_kamifg_verbose = 0;
+std::atomic<uint32_t> g_kfg_present_paths[5];  // defined by vk_hooks.cpp on the device
 
 namespace {
 

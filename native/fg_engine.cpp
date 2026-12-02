@@ -1347,7 +1347,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
     int n = snprintf(buf, sizeof(buf),
                      "state=%d\nsrc_fps=%.1f\nout_fps=%.1f\nreal=%u\ngen=%u\ndropped=%u\nstarved=%u\nnpu=%s\n"
                      "npu_ms=%.2f\nnpu_used=%u\nnpu_late=%u\nengine=%d\nmode=%d\nsize=%ux%u\nrefresh=%.1f\n"
-                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\nreleased=%u\nhistory=%zu\n",
+                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\nreleased=%u\nhistory=%zu\npresent_paths=%u/%u/%u/%u/%u\n",
                      s->st.state.load(), s->st.src_fps.load(), out_fps, real, gen, s->st.dropped.load(),
                      s->st.starved.load(),
                      !s->npu_on                                    ? "off"
@@ -1358,7 +1358,9 @@ void write_stats(FgSwapchain *s, int64_t now) {
                                                                    : "untrusted",
                      s->st.npu_ms.load(), s->st.npu_used.load(), s->st.npu_late.load(), s->cfg.engine, s->cfg.mode,
                      s->ext.width, s->ext.height, s->refresh ? 1e9 / s->refresh : 0.0,
-                     s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load(), s->last_zero, s->last_motion, s->st.released.load(), s->frames.size());
+                     s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load(), s->last_zero, s->last_motion, s->st.released.load(), s->frames.size(), g_kfg_present_paths[0].load(),
+                     g_kfg_present_paths[1].load(), g_kfg_present_paths[2].load(), g_kfg_present_paths[3].load(),
+                     g_kfg_present_paths[4].load());
     std::string tmp = s->stats_path + ".tmp";
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
@@ -1746,7 +1748,18 @@ void fg_adjust_swapchain_info(DeviceData *dd, VkSwapchainCreateInfoKHR *ci) {
     } else {
         ci->imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     }
-    if (g_cfg.force_fifo) ci->presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    // VK_EXT_swapchain_maintenance1: the app may list the present modes it will switch between;
+    // forcing a mode outside that list is invalid (some drivers crash on it)
+    bool fifo_allowed = true;
+    for (auto *p = (const VkBaseInStructure *)ci->pNext; p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT) {
+            auto *pm = (const VkSwapchainPresentModesCreateInfoEXT *)p;
+            fifo_allowed = false;
+            for (uint32_t i = 0; i < pm->presentModeCount; i++)
+                if (pm->pPresentModes[i] == VK_PRESENT_MODE_FIFO_KHR) fifo_allowed = true;
+            LOGI("fg: app lists %u present modes%s", pm->presentModeCount, fifo_allowed ? "" : " (no FIFO: not forced)");
+        }
+    if (g_cfg.force_fifo && fifo_allowed) ci->presentMode = VK_PRESENT_MODE_FIFO_KHR;
 }
 
 FgSwapchain *fg_swapchain_create(DeviceData *dd, VkSwapchainKHR sc, const VkSwapchainCreateInfoKHR *ci,

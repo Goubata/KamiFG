@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <atomic>
+
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -182,4 +184,67 @@ void kfg_log(int prio, const char *fmt, ...) {
         close(fd);
     }
     pthread_mutex_unlock(&mu);
+}
+
+// ------------------------------------------------------------------ crash record
+// A fatal signal in the game process is written to the log file with the faulting module
+// and offset (so a crash caused by -- or near -- KamiFG can be located), then handed on to
+// the previous handler (the game's own crash reporter / debuggerd) unchanged.
+#include <dlfcn.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <unwind.h>
+
+namespace {
+struct sigaction g_old_act[32];
+std::atomic<int> g_in_crash{0};
+
+void log_pc(const char *what, uintptr_t pc) {
+    Dl_info di{};
+    if (pc && dladdr((void *)pc, &di) && di.dli_fname) {
+        const char *b = strrchr(di.dli_fname, '/');
+        kfg_log(ANDROID_LOG_ERROR, "crash:   %s %s+0x%lx %s", what, b ? b + 1 : di.dli_fname,
+                (unsigned long)(pc - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "");
+    } else {
+        kfg_log(ANDROID_LOG_ERROR, "crash:   %s 0x%lx", what, (unsigned long)pc);
+    }
+}
+
+struct Bt { int n; };
+_Unwind_Reason_Code bt_cb(struct _Unwind_Context *ctx, void *arg) {
+    Bt *b = (Bt *)arg;
+    uintptr_t pc = _Unwind_GetIP(ctx);
+    if (pc) log_pc("#", pc);
+    return ++b->n >= 24 ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+
+void on_fatal(int sig, siginfo_t *si, void *uc_) {
+    if (g_in_crash.exchange(1) == 0) {
+        auto *uc = (ucontext_t *)uc_;
+        kfg_log(ANDROID_LOG_ERROR, "crash: signal %d code %d addr %p tid %d", sig, si ? si->si_code : 0,
+                si ? si->si_addr : nullptr, (int)gettid());
+#if defined(__aarch64__)
+        if (uc) {
+            log_pc("pc", (uintptr_t)uc->uc_mcontext.pc);
+            log_pc("lr", (uintptr_t)uc->uc_mcontext.regs[30]);
+        }
+#endif
+        Bt b{0};
+        _Unwind_Backtrace(bt_cb, &b);
+    }
+    // hand over: restore the previous action and return, the fault repeats into it
+    sigaction(sig, &g_old_act[sig], nullptr);
+    if (sig == SIGABRT) raise(sig);
+}
+} // namespace
+
+void kfg_install_crash_log() {
+    const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    for (int sig : sigs) {
+        struct sigaction sa{};
+        sa.sa_sigaction = on_fatal;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sig, &sa, &g_old_act[sig]);
+    }
 }

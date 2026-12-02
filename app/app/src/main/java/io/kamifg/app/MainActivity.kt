@@ -676,7 +676,11 @@ object Status {
             "echo '--- boot log'; cat /data/adb/kamifg/log/kamifg.log* 2>/dev/null | grep -v 'display refresh' | tail -n 400; " +
             "for f in /data/adb/kamifg/apps/*.conf; do p=\${f##*/}; p=\${p%.conf}; d=/proc/1/root/data/data/\$p/cache; " +
             "echo \"=== game \$p\"; cat \$d/kamifg_stats 2>/dev/null; echo '--- game log'; " +
-            "grep -v 'display refresh' \$d/kamifg_log.txt 2>/dev/null | tail -n 300; done; " +
+            "grep -v 'display refresh' \$d/kamifg_log.txt 2>/dev/null | tail -n 300; " +
+            "for t in \$(ls -t /data/tombstones/tombstone_[0-9]* 2>/dev/null | grep -v '\\.pb' | head -8); do " +
+            "grep -q \"\$p\" \$t && { echo \"--- tombstone \$t\"; grep -m4 -E '^Timestamp|^Cmdline|^pid|^signal' \$t; " +
+            "grep -m1 -A40 '^backtrace:' \$t; }; done; done; " +
+            "echo '--- crash buffer'; logcat -d -b crash | tail -n 120; " +
             "echo '--- logcat'; logcat -d -s kamifg | grep -v 'display refresh' | tail -n 600; } > /sdcard/Download/kamifg_log.txt 2>&1; chmod 0644 /sdcard/Download/kamifg_log.txt"
     ).ok
 }
