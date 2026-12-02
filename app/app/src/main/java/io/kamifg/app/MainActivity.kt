@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         I18n.update(this)
+        ensurePermissions(this)
         setContent {
             val dark = isSystemInDarkTheme()
             val ctx = LocalContext.current
@@ -191,6 +192,7 @@ fun AppsTab(apps: List<AppEntry>, configured: Map<String, Conf>, onPick: (AppEnt
             (query.isBlank() || a.label.contains(query, true) || a.pkg.contains(query, true))
     }.sortedWith(compareBy({ !configured.containsKey(it.pkg) }, { !it.game }, { it.label.lowercase() }))
     Column(Modifier.fillMaxSize()) {
+        Box(Modifier.padding(horizontal = 16.dp)) { PermissionCard() }
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             singleLine = true, placeholder = { Text(tr("アプリを検索", "Search apps")) })
         Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -395,19 +397,55 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
     SwitchRow(tr("HDRモード (このアプリの起動中)", "HDR mode (while this app runs)"), c.hdr,
         tr("SDRの映像をHDRに変換し、画面をHDR表示に切り替えます (ハイライトが明るく鮮やかに)",
            "Converts the SDR picture to HDR and switches the display to HDR (brighter, richer highlights)")) {
-        onChange(c.copy(hdr = it, hdrPanel = panelNits(ctxHdr)))
+        onChange(c.copy(hdr = it, hdrPanel = panelNits(ctxHdr), hdrTf = panelTf(ctxHdr)))
     }
     if (c.hdr) {
         val panel = panelNits(ctxHdr)
-        Text(tr("HDRピーク輝度: ${c.hdrPeak} nits (画面の最大 ${panel} nits)", "HDR peak brightness: ${c.hdrPeak} nits (panel max ${panel} nits)"))
-        Slider(c.hdrPeak.toFloat(), { onChange(c.copy(hdrPeak = (it / 50).toInt() * 50, hdrPanel = panel)) },
+        val tf = panelTf(ctxHdr)
+        fun upd(n: Conf) = onChange(n.copy(hdrPanel = panel, hdrTf = tf))
+        Text(tr("出力形式: ${if (tf == "pq") "HDR10 (PQ)" else "HLG"} ・ 画面の最大 $panel nits (自動判定)",
+                "Output: ${if (tf == "pq") "HDR10 (PQ)" else "HLG"} · panel max $panel nits (detected)"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+        Text(tr("白の明るさ: ${c.hdrWhite} nits", "White brightness: ${c.hdrWhite} nits"))
+        Text(tr("SDR の白 (ペーパーホワイト) の明るさ。上げると画面全体が明るくなります",
+                "Brightness of SDR white (paper white). Higher = brighter picture overall"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Slider(c.hdrWhite.toFloat(), { upd(c.copy(hdrWhite = (it / 10).toInt() * 10, hdrPeak = maxOf(c.hdrPeak, (it / 10).toInt() * 10))) },
+            valueRange = 100f..1000f)
+        ChoiceRow(listOf(150, 200, 300, 500), c.hdrWhite, { "$it nits" }) { w -> upd(c.copy(hdrWhite = w, hdrPeak = maxOf(c.hdrPeak, w))) }
+
+        Text(tr("ピーク輝度: ${c.hdrPeak} nits", "Peak brightness: ${c.hdrPeak} nits"))
+        Slider(c.hdrPeak.toFloat(), { upd(c.copy(hdrPeak = maxOf((it / 50).toInt() * 50, c.hdrWhite))) },
             valueRange = 200f..maxOf(panel, 400).toFloat())
-        Text(tr("白の明るさ (SDRの白): ${c.hdrWhite} nits", "White brightness (SDR white): ${c.hdrWhite} nits"))
-        Slider(c.hdrWhite.toFloat(), { onChange(c.copy(hdrWhite = (it / 10).toInt() * 10, hdrPanel = panel)) },
-            valueRange = 80f..minOf(maxOf(c.hdrPeak, 200), 800).toFloat())
-        Text(tr("白を上げると全体が明るく、ピークを上げると光や反射がより輝きます",
-                "Higher white = brighter overall; higher peak = brighter lights and reflections"),
-            style = MaterialTheme.typography.bodySmall)
+
+        Text(tr("ハイライトの伸び: ${c.hdrBoost}%", "Highlight boost: ${c.hdrBoost}%"))
+        Text(tr("明るい部分をピーク輝度へどこまで伸ばすか。0% = 白はペーパーホワイトのまま、100% = ピークまで",
+                "How far highlights stretch toward the peak: 0% = white stays at paper white, 100% = reaches the peak"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Slider(c.hdrBoost.toFloat(), { upd(c.copy(hdrBoost = (it / 5).toInt() * 5)) }, valueRange = 0f..100f)
+
+        Text(tr("ガンマ (影の深さ): ${if (c.hdrGamma <= 0) "sRGB" else "%.1f".format(c.hdrGamma / 100.0)}",
+                "Gamma (shadow depth): ${if (c.hdrGamma <= 0) "sRGB" else "%.1f".format(c.hdrGamma / 100.0)}"))
+        Text(tr("SDR を光の量に戻すときのガンマ。高いほど影が深く、締まった絵になります (標準 2.2)",
+                "Gamma used to turn SDR into linear light. Higher = deeper shadows (default 2.2)"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        ChoiceRow(listOf(0, 180, 200, 220, 240, 260), c.hdrGamma, { if (it == 0) "sRGB" else "%.1f".format(it / 100.0) }) { g -> upd(c.copy(hdrGamma = g)) }
+
+        Text(tr("コントラスト: ${c.hdrContrast}%", "Contrast: ${c.hdrContrast}%"))
+        Text(tr("S 字カーブのコントラスト。100% = そのまま (黒と白の位置は変わりません)",
+                "S-curve contrast. 100% = unchanged (black and white stay put)"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Slider(c.hdrContrast.toFloat(), { upd(c.copy(hdrContrast = (it / 5).toInt() * 5)) }, valueRange = 50f..150f)
+
+        Text(tr("彩度: ${c.hdrSat}%", "Saturation: ${c.hdrSat}%"))
+        Text(tr("色の鮮やかさ。100% = ゲームが描いたまま", "Colour saturation. 100% = as the game draws it"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Slider(c.hdrSat.toFloat(), { upd(c.copy(hdrSat = (it / 5).toInt() * 5)) }, valueRange = 50f..150f)
+
+        TextButton({ upd(c.copy(hdrWhite = 250, hdrPeak = minOf(1000, maxOf(panel, 400)), hdrBoost = 100, hdrGamma = 220, hdrContrast = 100, hdrSat = 100)) }) {
+            Text(tr("HDR 設定を初期値に戻す", "Reset HDR settings"))
+        }
     }
     SwitchRow(tr("目標以上なら素通し", "Pass through above target"), c.passthroughAbove) { onChange(c.copy(passthroughAbove = it)) }
 
@@ -552,6 +590,7 @@ fun StatusTab(configured: Map<String, Conf>) {
     var msg by remember { mutableStateOf("") }
     LaunchedEffect(Unit) { info = withContext(Dispatchers.IO) { Status.collect() } }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+        PermissionCard()
         if (info.isEmpty()) CircularProgressIndicator()
         info.forEach { (k, v) ->
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
@@ -628,7 +667,15 @@ object Status {
             "echo '--- module'; cat /data/adb/modules/kamifg/module.prop; ls -la /data/adb/modules/kamifg; " +
             "echo '--- config'; cat /data/adb/kamifg/global.conf; for f in /data/adb/kamifg/apps/*.conf; do echo \"## \$f\"; cat \"\$f\"; done; " +
             "echo '--- runtime'; ls -lZ /data/local/tmp/kamifg/lib /data/local/tmp/kamifg/models; ls -lZ /dev/fastrpc-cdsp; " +
-            "echo '--- logcat'; logcat -d -s kamifg | tail -n 800; } > /sdcard/Download/kamifg_log.txt 2>&1; chmod 0644 /sdcard/Download/kamifg_log.txt"
+            "echo '--- system'; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.board.platform; " +
+            "getprop ro.hardware.vulkan; getprop ro.hardware.egl; ls /data/adb/modules; " +
+            "dumpsys SurfaceFlinger 2>/dev/null | grep -m3 -iE 'GLES|Vulkan|driver'; " +
+            "dumpsys display 2>/dev/null | grep -m2 -oE 'hdrCapabilities[^}]*}|supportedColorModes[^]]*]'; " +
+            "echo '--- boot log'; cat /data/adb/kamifg/log/kamifg.log* 2>/dev/null | grep -v 'display refresh' | tail -n 400; " +
+            "for f in /data/adb/kamifg/apps/*.conf; do p=\${f##*/}; p=\${p%.conf}; d=/proc/1/root/data/data/\$p/cache; " +
+            "echo \"=== game \$p\"; cat \$d/kamifg_stats 2>/dev/null; echo '--- game log'; " +
+            "grep -v 'display refresh' \$d/kamifg_log.txt 2>/dev/null | tail -n 300; done; " +
+            "echo '--- logcat'; logcat -d -s kamifg | grep -v 'display refresh' | tail -n 600; } > /sdcard/Download/kamifg_log.txt 2>&1; chmod 0644 /sdcard/Download/kamifg_log.txt"
     ).ok
 }
 
@@ -640,3 +687,61 @@ fun panelNits(ctx: android.content.Context): Int = try {
     val l = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.hdrCapabilities?.desiredMaxLuminance ?: 0f
     if (l > 100f) l.toInt() else 1000
 } catch (_: Throwable) { 1000 }
+
+
+// Transfer function for the HDR output: HLG when the panel lists it, otherwise HDR10 (PQ)
+@Suppress("DEPRECATION")
+fun panelTf(ctx: android.content.Context): String = try {
+    val dm = ctx.getSystemService(android.hardware.display.DisplayManager::class.java)
+    val types = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.hdrCapabilities?.supportedHdrTypes ?: intArrayOf()
+    when {
+        types.contains(android.view.Display.HdrCapabilities.HDR_TYPE_HLG) -> "hlg"
+        types.contains(android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) ||
+            types.contains(android.view.Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) -> "pq"
+        else -> "hlg"
+    }
+} catch (_: Throwable) { "hlg" }
+
+
+// Permissions the HUD needs. With root, "display over other apps" is granted silently;
+// otherwise the UI offers the system screen. Notifications keep the HUD service alive.
+fun ensurePermissions(a: android.app.Activity) {
+    if (android.os.Build.VERSION.SDK_INT >= 33 &&
+        a.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+        a.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+    val prefs = a.getSharedPreferences("kfg", android.content.Context.MODE_PRIVATE)
+    Thread {
+        if (!Settings.canDrawOverlays(a)) Root.run("appops set ${a.packageName} SYSTEM_ALERT_WINDOW allow")
+        // first launch: the HUD is on by default
+        if (!prefs.contains("overlay")) prefs.edit().putBoolean("overlay", true).apply()
+        if (OverlayService.enabled(a) && Settings.canDrawOverlays(a)) a.runOnUiThread { OverlayService.start(a) }
+    }.start()
+}
+
+@Composable
+fun PermissionCard() {
+    val ctx = LocalContext.current
+    var granted by remember { mutableStateOf(Settings.canDrawOverlays(ctx)) }
+    LaunchedEffect(Unit) {
+        while (!granted) { kotlinx.coroutines.delay(1000); granted = Settings.canDrawOverlays(ctx) }
+    }
+    if (granted) return
+    Card(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+        Column(Modifier.padding(14.dp)) {
+            Text(tr("HUD を表示するには権限が必要です", "The HUD needs a permission"), fontWeight = FontWeight.Bold)
+            Text(tr("「他のアプリの上に重ねて表示」を KamiFG に許可してください。",
+                    "Allow KamiFG to \"display over other apps\"."), style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(8.dp))
+            Button({
+                Thread {
+                    Root.run("appops set ${ctx.packageName} SYSTEM_ALERT_WINDOW allow")
+                    if (!Settings.canDrawOverlays(ctx))
+                        ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    else OverlayService.start(ctx)
+                }.start()
+            }) { Text(tr("許可する", "Allow")) }
+        }
+    }
+}

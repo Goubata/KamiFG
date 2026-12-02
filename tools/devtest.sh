@@ -4,7 +4,7 @@
 set -e
 K=$(cd "$(dirname "$0")/.." && pwd); H=$K/tools/h
 if [ "$1" != "--nobuild" ]; then
-  (cd "$K/app" && ./gradlew --offline -q assembleRelease 2>&1 | grep -v 'SDK processing' || true)
+  (cd "$K/app" && ./gradlew --offline -q assembleRelease -Pkotlin.compiler.execution.strategy=in-process 2>&1 | grep -v 'SDK processing' || true)
   cp "$K/app/app/build/outputs/apk/release/app-release.apk" /sdcard/kfgdeploy/KamiFG.apk
   $H 'cp /sdcard/kfgdeploy/KamiFG.apk /data/local/tmp/KamiFG.apk && pm install -r -d /data/local/tmp/KamiFG.apk >/dev/null'
 else shift; fi

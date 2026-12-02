@@ -30,6 +30,11 @@ data class Conf(
     val hdrPeak: Int = 1000,   // highlight peak (nits)
     val hdrWhite: Int = 250,   // SDR white level (nits)
     val hdrPanel: Int = 1000,  // panel peak luminance (nits), measured by the app
+    val hdrTf: String = "hlg", // hlg / pq: picked from the panel's HDR types
+    val hdrBoost: Int = 100,   // highlight stretch toward the peak, %
+    val hdrGamma: Int = 220,   // SDR decode gamma x100, 0 = sRGB curve
+    val hdrContrast: Int = 100,
+    val hdrSat: Int = 100,
     val refreshHz: Int = -1,  // -1 lock to the FG target, 0 system, N lock the panel to N Hz
 ) {
     enum class Engine(val key: String) { GPU("gpu"), NPU("npu"), HYBRID("hybrid") }
@@ -64,6 +69,11 @@ data class Conf(
         append("hdr_peak=").append(hdrPeak).append('\n')
         append("hdr_white=").append(hdrWhite).append('\n')
         append("hdr_panel=").append(hdrPanel).append('\n')
+        append("hdr_tf=").append(hdrTf).append('\n')
+        append("hdr_boost=").append(hdrBoost).append('\n')
+        append("hdr_gamma=").append(if (hdrGamma <= 0) "srgb" else hdrGamma.toString()).append('\n')
+        append("hdr_contrast=").append(hdrContrast).append('\n')
+        append("hdr_sat=").append(hdrSat).append('\n')
     }
 
     companion object {
@@ -93,6 +103,11 @@ data class Conf(
                     "hdr_peak" -> c.copy(hdrPeak = (n ?: c.hdrPeak).coerceIn(100, 10000))
                     "hdr_white" -> c.copy(hdrWhite = (n ?: c.hdrWhite).coerceIn(50, 2000))
                     "hdr_panel" -> c.copy(hdrPanel = (n ?: c.hdrPanel).coerceIn(100, 10000))
+                    "hdr_tf" -> c.copy(hdrTf = if (v == "pq") "pq" else "hlg")
+                    "hdr_boost" -> c.copy(hdrBoost = (n ?: c.hdrBoost).coerceIn(0, 100))
+                    "hdr_gamma" -> c.copy(hdrGamma = if (v == "srgb") 0 else (n ?: c.hdrGamma).coerceIn(150, 300))
+                    "hdr_contrast" -> c.copy(hdrContrast = (n ?: c.hdrContrast).coerceIn(50, 150))
+                    "hdr_sat" -> c.copy(hdrSat = (n ?: c.hdrSat).coerceIn(50, 150))
                     "passthrough_above" -> c.copy(passthroughAbove = bool)
                     "min_source_fps" -> c.copy(minSourceFps = (n ?: c.minSourceFps).coerceIn(0, 120))
                     "frame_rate_vote" -> c.copy(frameRateVote = bool)

@@ -56,6 +56,11 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "hdr_peak")) c->hdr_peak = atoi(v);
     else if (!strcmp(k, "hdr_white")) c->hdr_white = atoi(v);
     else if (!strcmp(k, "hdr_panel")) c->hdr_panel = atoi(v);
+    else if (!strcmp(k, "hdr_tf")) c->hdr_tf = !strcmp(v, "pq") || !strcmp(v, "1");
+    else if (!strcmp(k, "hdr_boost")) c->hdr_boost = atoi(v);
+    else if (!strcmp(k, "hdr_gamma")) c->hdr_gamma = !strcmp(v, "srgb") ? 0 : (int)(atof(v) * (strchr(v, '.') ? 100 : 1));
+    else if (!strcmp(k, "hdr_contrast")) c->hdr_contrast = atoi(v);
+    else if (!strcmp(k, "hdr_sat")) c->hdr_sat = atoi(v);
 }
 
 char *trim(char *s) {

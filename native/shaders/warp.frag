@@ -26,8 +26,14 @@ layout(push_constant) uniform P {
     ivec2 gsize;      // GPU flow grid size
     int stats_base;
     float occl;       // occlusion sharpening strength
-    float hdr_w;      // HLG scene-linear level of SDR white
-    float hdr_b;      // highlight expansion up to the chosen peak (>= 1)
+    float hdr_white;    // nits of SDR white (paper white)
+    float hdr_peak;     // nits of the brightest highlight
+    float hdr_boost;    // 0..1: how far highlights are stretched toward the peak
+    float hdr_gamma;    // SDR decode gamma, 0 = sRGB curve
+    float hdr_contrast; // S-curve strength, 1 = unchanged (black and white fixed)
+    float hdr_sat;      // saturation, 1 = as drawn
+    float hdr_lw;       // panel peak nits (HLG display reference)
+    int hdr_tf;         // 0 HLG, 1 PQ
 } pc;
 
 mediump vec4 ca_best, cb_best;
@@ -182,20 +188,39 @@ float hlg_oetf(float e) {
     return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : a * log(12.0 * e - b) + c;
 }
 
+float pq_oetf(float nits) {
+    float l = pow(clamp(nits / 10000.0, 0.0, 1.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * l) / (1.0 + 18.6875 * l), 78.84375);
+}
+
 vec3 to_hdr(vec3 c) {
-    vec3 lin = (pc.flags & 256) != 0 ? c : srgb_to_linear(clamp(c, 0.0, 1.0));
-    // BT.709 -> BT.2020 primaries
+    // 1. the SDR signal (0..1, display-encoded)
+    vec3 x = (pc.flags & 256) != 0 ? linear_to_srgb(clamp(c, 0.0, 1.0)) : clamp(c, 0.0, 1.0);
+    // 2. contrast: an S-curve that keeps black and white where they are
+    if (pc.hdr_contrast > 1.0) x = mix(x, x * x * (3.0 - 2.0 * x), pc.hdr_contrast - 1.0);
+    else if (pc.hdr_contrast < 1.0) x = mix(x, 0.5 - sin(asin(clamp(1.0 - 2.0 * x, -1.0, 1.0)) / 3.0), 1.0 - pc.hdr_contrast);
+    // 3. to linear light with the chosen decode curve (higher gamma = deeper shadows)
+    vec3 lin = pc.hdr_gamma <= 0.0 ? srgb_to_linear(x) : pow(x, vec3(pc.hdr_gamma));
+    // 4. BT.709 -> BT.2020 primaries, then saturation around the luminance
     const mat3 M = mat3(0.6274, 0.0691, 0.0164,
                         0.3293, 0.9195, 0.0880,
                         0.0433, 0.0114, 0.8956);
     vec3 r = max(M * lin, 0.0);
-    // SDR white -> pc.hdr_w (the chosen white nits); the brightest ~40% of the range is lifted
-    // smoothly toward the chosen peak (pc.hdr_b = peak / white in HLG scene light)
     float y = dot(r, vec3(0.2627, 0.6780, 0.0593));
+    r = max(vec3(y) + (r - vec3(y)) * pc.hdr_sat, 0.0);
+    // 5. display light: SDR white at paper white, the brightest part stretched toward the peak
     float k = smoothstep(0.6, 1.0, y);
-    float boost = 1.0 + (pc.hdr_b - 1.0) * k * k;
-    vec3 e = min(r * pc.hdr_w * boost, vec3(1.0));
-    vec3 sig = vec3(hlg_oetf(e.r), hlg_oetf(e.g), hlg_oetf(e.b));
+    float mult = 1.0 + (pc.hdr_peak / pc.hdr_white - 1.0) * pc.hdr_boost * k * k;
+    vec3 nits = min(r * pc.hdr_white * mult, vec3(pc.hdr_peak));
+    vec3 sig;
+    if (pc.hdr_tf == 1) {
+        sig = vec3(pq_oetf(nits.r), pq_oetf(nits.g), pq_oetf(nits.b));
+    } else {
+        // HLG: undo the panel's OOTF (Yd = Lw * E^g), then the HLG OETF
+        float g = 1.2 + 0.42 * log(pc.hdr_lw / 1000.0) / log(10.0);
+        vec3 e = pow(clamp(nits / pc.hdr_lw, 0.0, 1.0), vec3(1.0 / g));
+        sig = vec3(hlg_oetf(e.r), hlg_oetf(e.g), hlg_oetf(e.b));
+    }
     // an sRGB attachment re-encodes what we write: hand it the value that encodes to sig
     return (pc.flags & 256) != 0 ? srgb_to_linear(sig) : sig;
 }

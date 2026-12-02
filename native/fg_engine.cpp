@@ -105,7 +105,15 @@ struct PcDec {
     int32_t kind, mask_ch;
     float mask_pol, bias;
 };
-struct PcWarp { float isx, isy, t; int32_t flags; int32_t gw, gh, stats_base; float occl, hdr_w, hdr_b; };
+struct PcWarp {
+    float isx, isy, t;
+    int32_t flags;
+    int32_t gw, gh, stats_base;
+    float occl;
+    // HDR output
+    float hdr_white, hdr_peak, hdr_boost, hdr_gamma, hdr_contrast, hdr_sat, hdr_lw;
+    int32_t hdr_tf;
+};
 
 struct Frame {
     uint64_t seq = 0;
@@ -1291,13 +1299,15 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
     if (cfg.quality >= FG_Q_ULTRA && s->thermal < 2) flags |= 64;
     if (cfg.hdr && s->hdr_on == 1) {
         flags |= 128;
-        // HLG is display-referred through the panel's OOTF: Yd = Lw * E^gamma
-        double Lw = cfg.hdr_panel > 100 ? cfg.hdr_panel : 1000.0;
-        double gamma = 1.2 + 0.42 * log10(Lw / 1000.0);
-        double ew = pow(std::clamp(cfg.hdr_white / Lw, 0.01, 1.0), 1.0 / gamma);
-        double ep = pow(std::clamp(cfg.hdr_peak / Lw, 0.01, 1.0), 1.0 / gamma);
-        pw.hdr_w = (float)ew;
-        pw.hdr_b = (float)std::max(1.0, ep / ew);
+        double lw = cfg.hdr_panel > 100 ? cfg.hdr_panel : 1000.0;
+        pw.hdr_lw = (float)lw;
+        pw.hdr_white = (float)std::clamp((double)cfg.hdr_white, 50.0, lw);
+        pw.hdr_peak = (float)std::clamp((double)cfg.hdr_peak, (double)pw.hdr_white, lw);
+        pw.hdr_boost = (float)std::clamp(cfg.hdr_boost / 100.0, 0.0, 1.0);
+        pw.hdr_gamma = cfg.hdr_gamma <= 0 ? 0.0f : (float)std::clamp(cfg.hdr_gamma / 100.0, 1.5, 3.0);
+        pw.hdr_contrast = (float)std::clamp(cfg.hdr_contrast / 100.0, 0.5, 1.5);
+        pw.hdr_sat = (float)std::clamp(cfg.hdr_sat / 100.0, 0.5, 1.5);
+        pw.hdr_tf = cfg.hdr_tf ? 1 : 0;
     }
     if (s->srgb) flags |= 256;
     pw.flags = flags;
@@ -1393,9 +1403,11 @@ void hdr_set(FgSwapchain *s, bool on) {
     static auto getDs = (PFN_getDs)dlsym(RTLD_DEFAULT, "ANativeWindow_getBuffersDataSpace");
     if (!setDs) return;
     if (s->ds_orig < 0) s->ds_orig = getDs ? std::max(getDs(s->win), 0) : 0;
-    const int32_t BT2020_HLG = (6 << 16) | (8 << 22) | (1 << 27);  // STANDARD_BT2020 | TRANSFER_HLG | RANGE_FULL
-    int32_t r = setDs(s->win, on ? BT2020_HLG : s->ds_orig);
-    LOGI("fg: HDR output %s (dataspace 0x%x, rc %d)", on ? "on" : "off", on ? BT2020_HLG : s->ds_orig, r);
+    // STANDARD_BT2020 | TRANSFER_HLG (8) or TRANSFER_ST2084 (7) | RANGE_FULL
+    const int32_t ds = (6 << 16) | ((s->cfg.hdr_tf ? 7 : 8) << 22) | (1 << 27);
+    int32_t r = setDs(s->win, on ? ds : s->ds_orig);
+    LOGI("fg: HDR output %s (%s, dataspace 0x%x, rc %d)", on ? "on" : "off", s->cfg.hdr_tf ? "PQ" : "HLG",
+         on ? ds : s->ds_orig, r);
     s->hdr_on = on ? 1 : 0;
 }
 
