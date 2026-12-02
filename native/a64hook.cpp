@@ -1,5 +1,6 @@
 #include "a64hook.h"
 
+#include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
 #include <mutex>
@@ -262,25 +263,62 @@ bool relocate(Emitter &e, uint32_t ins, uintptr_t pc) {
     return true;
 }
 
-bool write_code(void *addr, const void *src, size_t n) {
-    uintptr_t page = (uintptr_t)addr & ~uintptr_t(4095);
-    uintptr_t end = ((uintptr_t)addr + n + 4095) & ~uintptr_t(4095);
-    if (mprotect((void *)page, end - page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-        if (n == 4) __atomic_store_n((uint32_t *)addr, *(const uint32_t *)src, __ATOMIC_SEQ_CST);
-        else memcpy(addr, src, n);
-        mprotect((void *)page, end - page, PROT_READ | PROT_EXEC);
-        __builtin___clear_cache((char *)addr, (char *)addr + n);
-        return true;
-    }
-    // Fallback: /proc/self/mem ignores page protections (no execmod needed).
-    int fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+// Replaces one code page by an identical, patched copy without ever making any page
+// writable+executable: the page is copied into a memfd, patched there, and the memfd is
+// mapped read+execute over the original address in one MAP_FIXED step (threads running
+// in the page see identical bytes except the patched ones). No execmod, no RWX.
+bool replace_page(uintptr_t page, uintptr_t addr, const void *src, size_t n) {
+    int fd = (int)syscall(__NR_memfd_create, "kfg-text", 1u /* MFD_CLOEXEC */);
     if (fd < 0) return false;
-    ssize_t w = pwrite64(fd, src, n, (off64_t)(uintptr_t)addr);
+    bool ok = false;
+    if (ftruncate(fd, 4096) == 0) {
+        void *w = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (w != MAP_FAILED) {
+            memcpy(w, (const void *)page, 4096);
+            memcpy((uint8_t *)w + (addr - page), src, n);
+            munmap(w, 4096);
+            void *x = mmap((void *)page, 4096, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, 0);
+            ok = x == (void *)page;
+        }
+    }
     close(fd);
-    if (w != (ssize_t)n) return false;
-    __builtin___clear_cache((char *)addr, (char *)addr + n);
-    return true;
+    return ok;
 }
+
+// Writes over existing code. Order: /proc/self/mem (keeps the original mapping, needs a
+// context that may open it), then the page replacement above. There is deliberately no
+// mprotect route: re-adding PROT_EXEC to a modified file page needs SELinux execmod, and
+// where it is refused (seen on Samsung, Android 17) the page stays writable and is not
+// executed -- the next call into libvulkan faults with SEGV_ACCERR.
+bool write_code(void *addr, const void *src, size_t n) {
+    int fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = pwrite64(fd, src, n, (off64_t)(uintptr_t)addr);
+        close(fd);
+        if (w == (ssize_t)n && !memcmp(addr, src, n)) {
+            __builtin___clear_cache((char *)addr, (char *)addr + n);
+            return true;
+        }
+    }
+    const uint8_t *b = (const uint8_t *)src;
+    uintptr_t a = (uintptr_t)addr;
+    while (n) {  // per page (a far patch may straddle two)
+        uintptr_t page = a & ~uintptr_t(4095);
+        size_t chunk = std::min<size_t>(n, page + 4096 - a);
+        if (!replace_page(page, a, b, chunk)) {
+            LOGE("hook: code page %p could not be replaced (errno %d)", (void *)page, errno);
+            return false;
+        }
+        __builtin___clear_cache((char *)a, (char *)a + chunk);
+        a += chunk;
+        b += chunk;
+        n -= chunk;
+    }
+    return memcmp(addr, src, (size_t)(a - (uintptr_t)addr)) == 0;
+}
+
+
+
 
 } // namespace
 
@@ -353,6 +391,7 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
             LOGE("hook %p: cannot write code (errno %d)", (void *)patch, errno);
             return false;
         }
+        if (!page_is_exec(patch)) LOGE("hook %p: patched page is not executable", (void *)patch);
         return true;
     }
 
@@ -376,5 +415,6 @@ bool a64_hook(void *target_in, void *replacement, void **orig) {
     *orig = tramp;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!write_code((void *)patch, far, 16)) return false;
+    if (!page_is_exec(patch)) LOGE("hook %p: patched page is not executable", (void *)patch);
     return true;
 }
