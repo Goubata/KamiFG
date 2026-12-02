@@ -76,15 +76,27 @@ while true; do
     want=""
     fg=""
     if grep -q '^enabled=0' $D/global.conf 2>/dev/null; then master=0; else master=1; fi
+    # the focused app as the window manager sees it (a backgrounded game can keep
+    # oom_score_adj 0 on some ROMs / with game modes, which left the refresh lock on)
+    top=$(dumpsys window displays 2>/dev/null | grep -m1 'mFocusedApp=' | sed -n 's/.* u[0-9]* \([^/ ]*\)\/.*/\1/p')
     for f in $D/apps/*.conf; do
         [ -f "$f" ] || continue
         pkg=${f##*/}; pkg=${pkg%.conf}
         on=0
         [ "$master" = 1 ] && grep -q '^enabled=1' "$f" && on=1
         front=0
-        for pid in $(pidof "$pkg" 2>/dev/null); do
-            [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] && { front=1; break; }
-        done
+        if [ -n "$top" ]; then
+            [ "$pkg" = "$top" ] && pidof "$pkg" >/dev/null 2>&1 && front=1
+        else  # window manager not readable from here: fall back to the process priority
+            # of the app process itself (a zygote child): games fork helper processes with the
+            # same name that keep oom_score_adj 0 after the game went to the background
+            zy=" $(pidof zygote64 zygote 2>/dev/null) "
+            for pid in $(pidof "$pkg" 2>/dev/null); do
+                pp=$(cut -d' ' -f4 /proc/$pid/stat 2>/dev/null)
+                case "$zy" in *" $pp "*) ;; *) continue ;; esac
+                [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] && { front=1; break; }
+            done
+        fi
         [ "$front" = 1 ] || continue
         [ "$on" = 1 ] && fg="$pkg"
         hz=$(grep -m1 '^refresh_hz=' "$f" | cut -d= -f2); [ -z "$hz" ] && hz=-1
@@ -99,6 +111,13 @@ while true; do
         [ -n "$hz" ] && want="$pkg:$hz"
         break
     done
+    # leaving needs 2 s in a row (app-switch transitions can briefly focus something else)
+    if [ -z "$want" ] && [ -n "$applied" ]; then
+        miss=$((${miss:-0} + 1))
+        [ "$miss" -lt 2 ] && want="$applied"
+    else
+        miss=0
+    fi
     if [ "$want" != "$applied" ]; then
         if [ -n "$want" ]; then apply "${want##*:}"; else restore_state; fi
         applied="$want"
