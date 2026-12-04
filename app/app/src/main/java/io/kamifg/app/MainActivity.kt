@@ -452,6 +452,11 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
            "All frames generated between two real frames use the same motion choice, so they do not shimmer against each other (each frame is slightly less exact)")) {
         onChange(c.copy(stableSelect = it))
     }
+    SwitchRow(tr("引っかかりを滑らかに", "Smooth out hitches"), c.elastic,
+        tr("ゲームが一瞬止まったとき、動きを飛ばさずに少し速めて追いつきます (カクつきが目立ちにくくなります)",
+           "When the game hitches, motion catches up slightly faster instead of skipping ahead (stutter is less visible)")) {
+        onChange(c.copy(elastic = it))
+    }
     SwitchRow(tr("目標以上なら素通し", "Pass through above target"), c.passthroughAbove) { onChange(c.copy(passthroughAbove = it)) }
 
     Spacer(Modifier.height(8.dp))

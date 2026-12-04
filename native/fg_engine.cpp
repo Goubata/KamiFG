@@ -228,6 +228,7 @@ struct FgSwapchain {
     uint64_t prev_captured_seq = 0;
     int64_t D = 0;          // source interval estimate (ns)
     int64_t last_t_s = 0, last_t_app = 0;
+    int64_t lag = 0;  // elastic timeline: how far content time runs behind the nominal clock
     int64_t refresh = 0;    // display refresh period (ns)
     int64_t refresh_t = 0;  // last refresh re-read
     int thermal = 0;        // AThermal status
@@ -1533,10 +1534,7 @@ void ingest(FgSwapchain *s, Frame &fr) {
         int64_t pred = s->last_t_s + s->D;
         // games sample their simulation clock once per frame, so the present time tracks
         // the content time closely: follow it, only damping CPU timing noise
-        static const int gain = [] {
-            const char *e = getenv("KAMIFG_TS_GAIN");  // percent, test/tuning only
-            return e ? atoi(e) : 70;
-        }();
+        const int gain = s->cfg.ts_gain;
         int64_t ts = pred + (fr.t_app - pred) * gain / 100;
         ts = std::max(ts, fr.t_app - s->D / 2);
         ts = std::min<int64_t>(ts, fr.t_app + 2000000LL);
@@ -1633,6 +1631,7 @@ void pacer_main(FgSwapchain *s) {
         if (want != s->fg_mode) {
             s->want_since = 0;
             s->fg_mode = want;
+            s->lag = 0;
             T = 0;
             LOGI("fg: %s (src %.1f fps -> out %.1f fps)", want ? "generating" : "passthrough", src, out);
             if (want) vote_frame_rate(s);
@@ -1657,7 +1656,11 @@ void pacer_main(FgSwapchain *s) {
         // tau must not pass a frame before it has been captured, and the frame for tick T
         // is rendered `lead` ahead of T
         int64_t L = s->D + cfg.latency_margin_us * 1000LL + s->extra_margin + lead + 500000LL;
-        int64_t tau = T - L;
+        // elastic timeline: after a source hitch the content clock does not jump to catch up;
+        // it runs slightly fast (1 + 1/4) until the lag is gone, so a hitch looks like a short
+        // ease instead of a freeze followed by a skip
+        if (s->lag > 0) s->lag -= std::min<int64_t>(s->lag, s->cfg.elastic ? O / 4 : s->lag);
+        int64_t tau = T - L - s->lag;
 
         // Every tick shows the content at time tau, whatever the source cadence. Real
         // frames are not shown "as is" at the tick after they arrive (that would display
@@ -1682,6 +1685,8 @@ void pacer_main(FgSwapchain *s) {
                 s->st.starved++;
                 s->stable_ticks = 0;
                 if (s->extra_margin < 8000000) s->extra_margin += 500000;
+                // hold the content clock at the newest frame: resume from here, not ahead of it
+                if (s->cfg.elastic && tau > a->t_s) s->lag = std::min<int64_t>(s->lag + (tau - a->t_s), std::min<int64_t>(2 * s->D, 100000000LL));
                 a = b = nullptr;
             }
         }
