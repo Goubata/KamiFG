@@ -1419,7 +1419,12 @@ void adpf_init(FgSwapchain *s, int64_t target) {
 // HDR mode: the output pass encodes HLG (BT.2020) and the window is tagged with that
 // dataspace, so the panel switches to HDR and its headroom lights up the highlights.
 void hdr_set(FgSwapchain *s, bool on) {
-    if (!s->win || (int)on == s->hdr_on) return;
+    if ((int)on == s->hdr_on) return;
+    if (!s->win) {
+        if (on) LOGW("fg: HDR requested but the game's window is unknown");
+        s->hdr_on = on ? 1 : 0;
+        return;
+    }
     typedef int32_t (*PFN_setDs)(ANativeWindow *, int32_t);
     typedef int32_t (*PFN_getDs)(ANativeWindow *);
     static auto setDs = (PFN_setDs)dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace");

@@ -5,6 +5,8 @@
 #include <android/native_window.h>
 #include <dlfcn.h>
 #include <sched.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <time.h>
 #include <algorithm>
 #include <shared_mutex>
@@ -322,6 +324,27 @@ VKAPI_ATTR void VKAPI_CALL hk_GetDeviceQueue2(VkDevice dev, const VkDeviceQueueI
     }
 }
 
+// Reads memory that may not be mapped without faulting (process_vm_readv on ourselves).
+bool safe_read(const void *src, void *dst, size_t n) {
+    iovec l{dst, n}, r{const_cast<void *>(src), n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+
+// Fallback when the surface was not seen being created (some games reach the driver's
+// vkCreateAndroidSurfaceKHR without passing our hook): the platform loader's VkSurfaceKHR is
+// a pointer to its Surface object, whose first member is the sp<ANativeWindow>. Accepted
+// only if that points at a real ANativeWindow (magic '_wnd' and matching struct version).
+ANativeWindow *window_from_loader_surface(VkSurfaceKHR surf) {
+    void *p = (void *)(uintptr_t)surf;
+    ANativeWindow *w = nullptr;
+    if (!p || !safe_read(p, &w, sizeof(w)) || !w) return nullptr;
+    int32_t hdr[2] = {0, 0};  // android_native_base_t { int magic; int version; ... }
+    if (!safe_read(w, hdr, sizeof(hdr))) return nullptr;
+    const int32_t kMagic = ('_' << 24) | ('w' << 16) | ('n' << 8) | 'd';
+    if (hdr[0] != kMagic || hdr[1] < 64 || hdr[1] > 4096) return nullptr;
+    return w;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hk_CreateAndroidSurfaceKHR(VkInstance inst, const VkAndroidSurfaceCreateInfoKHR *ci,
                                                           const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
     InstanceData *id = find_in(g_inst, inst);
@@ -381,7 +404,20 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_CreateSwapchainKHR(VkDevice dev, const VkSwapc
         if (r != VK_SUCCESS) return r;
     }
     FgSwapchain *fs = nullptr;
-    if (modified) fs = fg_swapchain_create(dd, *out, &mod, kfg_window_of_surface(ci->surface));
+    if (modified) {
+        ANativeWindow *win = kfg_window_of_surface(ci->surface);
+        const char *src = "hooked surface";
+        if (!win && (win = window_from_loader_surface(ci->surface))) {
+            src = "loader surface";
+            ANativeWindow_acquire(win);
+            std::unique_lock<std::shared_mutex> lk(g_mu);
+            g_surf[ci->surface] = win;
+        }
+        if (!win) src = "unknown (no HDR / rate vote)";
+        else if (src[0] == 'h' && window_from_loader_surface(ci->surface) != win) src = "hooked surface (loader layout differs)";
+        LOGI("vk: swapchain window %p from %s", (void *)win, src);
+        fs = fg_swapchain_create(dd, *out, &mod, win);
+    }
     std::unique_lock<std::shared_mutex> lk(g_mu);
     g_sc[*out] = {dd, fs};
     return r;

@@ -123,7 +123,12 @@ while true; do
         applied="$want"
     fi
     # the settings app's HUD runs only while a game with KamiFG is in front
-    if [ -n "$fg" ] && [ ! -f $D/hud_off ]; then
+    # HUD start/stop only after 2 s in the same state: a stop that reaches the service
+    # before it called startForeground() crashes the app (games flip focus while starting)
+    if [ "$fg" = "${hud_seen:-}" ]; then hud_stable=$((${hud_stable:-0} + 1)); else hud_stable=0; hud_seen="$fg"; fi
+    if [ "$hud_stable" -lt 2 ]; then
+        :
+    elif [ -n "$fg" ] && [ ! -f $D/hud_off ]; then
         hud_tick=$((hud_tick + 1))
         # (re)start on entering the game, and every 30 s while it stays in front (harmless if running)
         if [ "$fg" != "$hud_pkg" ] || [ "$hud_tick" -ge 30 ]; then
