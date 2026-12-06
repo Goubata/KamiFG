@@ -442,7 +442,7 @@ static bool build_kdepth(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
         off += wb + bb;
         L.push_back(l);
     }
-    if (L.size() != 11) return false;
+    if (L.size() != 11 && L.size() != 12) return false;  // 12: v2 with the full-resolution stage d0
     auto by = [&](const char *n) -> KfmLayer & {
         for (auto &l : L)
             if (l.name == n) return l;
@@ -471,6 +471,7 @@ static bool build_kdepth(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     auto d3 = cv(gb.up_cat(d4, e3), "d3");
     auto d2 = cv(gb.up_cat(d3, e2), "d2");
     auto d1 = cv(gb.up_cat(d2, e1), "d1");
+    if (L.size() == 12) d1 = cv(gb.up_cat(d1, x), "d0");  // v2: refine at the input resolution
     auto hd = cv(d1, "head", false);
     // the head output itself is the graph output: re-route through an identity-free reshape
     Qnn_Tensor_t out = gb.tensor(QNN_TENSOR_TYPE_APP_READ, {1, hd.h, hd.w, 1});
