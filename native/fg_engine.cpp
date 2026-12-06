@@ -1754,8 +1754,10 @@ void hdr_set(FgSwapchain *s, bool on) {
     // did nothing
     if (s->ds_orig < 0) s->ds_orig = std::max(ANativeWindow_getBuffersDataSpace(s->win), 0);
     auto setDs = ANativeWindow_setBuffersDataSpace;
-    // STANDARD_BT2020 | TRANSFER_HLG (8) or TRANSFER_ST2084 (7) | RANGE_FULL
-    const int32_t ds = (6 << 16) | ((s->cfg.hdr_tf ? 7 : 8) << 22) | (1 << 27);
+    // STANDARD_BT2020 | TRANSFER_HLG (8) or TRANSFER_ST2084 (7), range unspecified. With
+    // RANGE_FULL the panel is right, but the compositor's GPU path (screenshots, screen
+    // recording) decodes the buffer with swapped/shifted colours; without it both are right.
+    const int32_t ds = s->cfg.hdr_ds ? s->cfg.hdr_ds : (6 << 16) | ((s->cfg.hdr_tf ? 7 : 8) << 22);
     int32_t r = setDs(s->win, on ? ds : s->ds_orig);
     LOGI("fg: HDR output %s (%s, dataspace 0x%x, rc %d)", on ? "on" : "off", s->cfg.hdr_tf ? "PQ" : "HLG",
          on ? ds : s->ds_orig, r);

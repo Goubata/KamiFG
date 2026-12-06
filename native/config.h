@@ -69,6 +69,7 @@ struct FgConfig {
     int32_t hdr_white;         // SDR white level in HDR (nits)
     int32_t hdr_panel;         // panel peak luminance (nits, written by the app)
     int32_t hdr_tf;            // 0 = HLG, 1 = PQ (HDR10): picked by the app from the panel's HDR types
+    int32_t hdr_ds;            // test: dataspace override (0 = default)
     int32_t hdr_boost;         // highlight stretch toward the peak, 0..100 %
     int32_t hdr_gamma;         // SDR decode gamma x100 (180..260), 0 = sRGB curve
     int32_t hdr_contrast;      // S-curve contrast, 50..150 %
@@ -120,6 +121,7 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->hdr_white = 250;
     c->hdr_panel = 1000;
     c->hdr_tf = 0;
+    c->hdr_ds = 0;
     c->hdr_boost = 100;
     c->hdr_gamma = 220;
     c->hdr_contrast = 100;
