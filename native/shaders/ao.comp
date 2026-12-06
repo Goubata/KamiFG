@@ -3,23 +3,31 @@
 // depth (median 0, mean abs deviation 1, larger = nearer; tensor orientation) and the frame's
 // own colours (the depth model input, tensor resolution, sRGB-encoded 0..1).
 //   ambient occlusion, bloom, god rays toward the brightest distant region (found on the CPU
-//   from the same frame), screen-space reflections on smooth ground-like surfaces.
-// Output (game orientation): a = multiplier (AO, reduced where a reflection replaces the
-// colour), rgb = linear light added after the multiply. The warp shader moves it with the same
-// vectors as the colours, so generated frames get their own matching lighting.
+//   from the same frame), reflections on smooth ground-like surfaces.
+// Three dispatches per frame (pc.mode):
+//   0: learn the HUD / UI mask (what stays put with sharp edges while the scene moves)
+//   2: dilate it (glyph interiors, panel outlines)
+//   1: lighting. Nothing is lit on the HUD, and the HUD is never a light source or occluder.
+// Outputs (game orientation):
+//   Ao: a = multiplier (AO, reduced where a reflection replaces the colour), rgb = added linear light
+//   Rf: x = reflection weight, y = mirror line (tensor y, 0..1), z = 1 when tensor y is game x.
+//       The warp shader samples the FULL-resolution frame about that line: sharp reflections.
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(binding = 0, std430) readonly buffer D { uint d[]; } dbuf;  // fp16 [oh][ow] (NPU output)
 layout(binding = 1, rgba8) uniform writeonly image2D Ao;
 layout(binding = 2, std430) readonly buffer C { uint d[]; } cbuf;  // fp16 [th][tw][3] (NPU input)
 layout(binding = 3, std430) readonly buffer PC { uint d[]; } pbuf;  // the previous frame's colours
-layout(binding = 4, rgba8) uniform image2D Hud;                      // r: HUD/UI likelihood (persistent)
+layout(binding = 4, rgba8) uniform image2D Hud;                      // r: learned, g: dilated
 layout(binding = 5, rgba8) uniform readonly image2D PrevL;          // the previous frame's lighting
+layout(binding = 6, rgba16f) uniform writeonly image2D Rf;
+layout(binding = 7, rgba16f) uniform readonly image2D PrevR;
+layout(binding = 8, std430) writeonly buffer G { float h[]; } grid;  // HUD at the sun-search grid (CPU)
 layout(push_constant) uniform P {
     int aw, ah;      // output image size (game orientation)
     int transpose;
     int dw, dh;      // depth tensor W, H
     int tw, th;      // colour tensor W, H
-    int pad0;
+    int mode;
     float radius;    // AO radius, fraction of the tensor width
     float strength;  // AO 0..1
     float bloom, rays, refl;  // 0..1
@@ -46,16 +54,6 @@ float half_at(uint k) {
     vec2 h = unpackHalf2x16(cbuf.d[k >> 1]);
     return (k & 1u) != 0u ? h.y : h.x;
 }
-
-vec3 col(vec2 tuv) {  // nearest, linear light
-    ivec2 q = clamp(ivec2(tuv * vec2(pc.tw, pc.th)), ivec2(0), ivec2(pc.tw, pc.th) - 1);
-    uint k = uint(q.y * pc.tw + q.x) * 3u;
-    vec3 c = vec3(half_at(k), half_at(k + 1u), half_at(k + 2u));
-    return c * c * (0.3 * c + 0.7);  // ~sRGB decode, cheap
-}
-
-float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-
 float phalf(uint k) {
     vec2 h = unpackHalf2x16(pbuf.d[k >> 1]);
     return (k & 1u) != 0u ? h.y : h.x;
@@ -67,19 +65,92 @@ vec3 raw(ivec2 q, bool prev) {  // sRGB-encoded tensor colour
     return prev ? vec3(phalf(k), phalf(k + 1u), phalf(k + 2u)) : vec3(half_at(k), half_at(k + 1u), half_at(k + 2u));
 }
 
+vec3 col(vec2 tuv) {  // nearest, linear light
+    vec3 c = raw(ivec2(tuv * vec2(pc.tw, pc.th)), false);
+    return c * c * (0.3 * c + 0.7);  // ~sRGB decode, cheap
+}
+
+float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+ivec2 to_img(vec2 tuv) {  // tensor uv -> lighting image texel (game orientation)
+    vec2 guv = pc.transpose != 0 ? tuv.yx : tuv;
+    return clamp(ivec2(guv * vec2(pc.aw, pc.ah)), ivec2(0), ivec2(pc.aw, pc.ah) - 1);
+}
+
+float hud_at(vec2 tuv) { return smoothstep(0.3, 0.6, imageLoad(Hud, to_img(tuv)).g); }
+
+// edge-aware depth: the depth model's output is half the colour resolution; of the four depth
+// texels around this point, those whose colour matches this pixel's colour count -- object
+// outlines follow the picture instead of the coarse depth grid (no halo, no offset)
+float dep_edge(vec2 tuv) {
+    vec3 c0 = raw(ivec2(tuv * vec2(pc.tw, pc.th)), false);
+    vec2 x = tuv * vec2(pc.dw, pc.dh) - 0.5;
+    ivec2 i = ivec2(floor(x));
+    vec2 f = x - vec2(i);
+    float acc = 0.0, ws = 0.0;
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        vec2 cuv = (vec2(i + o) + 0.5) / vec2(pc.dw, pc.dh);
+        vec3 d = abs(raw(ivec2(cuv * vec2(pc.tw, pc.th)), false) - c0);
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        w *= exp(-12.0 * (d.r + d.g + d.b)) + 1e-3;
+        acc += texel(i + o) * w;
+        ws += w;
+    }
+    return acc / ws;
+}
+
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
     if (g.x >= pc.aw || g.y >= pc.ah) return;
     vec2 uv = (vec2(g) + 0.5) / vec2(pc.aw, pc.ah);
     vec2 tuv = pc.transpose != 0 ? uv.yx : uv;
+    ivec2 tq = ivec2(tuv * vec2(pc.tw, pc.th));
+    vec3 c0 = raw(tq, false);
+    float change = 1.0;
+    if (pc.prevok != 0) {
+        vec3 dc = abs(c0 - raw(tq, true));
+        change = max(dc.r, max(dc.g, dc.b));
+    }
+
+    if (pc.mode == 0) {
+        // ---- HUD learning: unchanged while the scene moves. Sharp-edged (text, icons, gauges)
+        // learns fast; flat unchanged parts (panels) learn slowly and only beside a learned edge
+        vec4 hv = imageLoad(Hud, g);
+        float h = hv.r;
+        if (pc.moving > 0.5 && pc.prevok != 0) {
+            vec3 cx = raw(tq + ivec2(1, 0), false), cy = raw(tq + ivec2(0, 1), false);
+            vec3 ex = abs(cx - c0), ey = abs(cy - c0);
+            float edge = max(max(ex.r, max(ex.g, ex.b)), max(ey.r, max(ey.g, ey.b)));
+            if (change < 0.012 && edge > 0.03) h = min(1.0, h + 0.15);
+            else if (change < 0.008 && hv.g > 0.5) h = min(1.0, h + 0.05);
+            else if (change > 0.05) h = max(0.0, h - 0.34);
+        }
+        imageStore(Hud, g, vec4(h, hv.g, 0.0, 1.0));
+        return;
+    }
+    if (pc.mode == 2) {
+        float h = imageLoad(Hud, g).r, hm = h;
+        for (int y = -3; y <= 3; y++)
+            for (int x = -3; x <= 3; x++)
+                if (abs(x) + abs(y) <= 4)
+                    hm = max(hm, imageLoad(Hud, clamp(g + ivec2(x, y), ivec2(0), ivec2(pc.aw, pc.ah) - 1)).r);
+        imageStore(Hud, g, vec4(h, hm, 0.0, 1.0));
+        return;
+    }
+
+    // sun search grid for the CPU: where the HUD is, nothing is a light source
+    if (g.x < 48 && g.y < 20) grid.h[g.y * 48 + g.x] = hud_at((vec2(g) + 0.5) / vec2(48.0, 20.0));
+
     vec2 tsz = vec2(pc.dw, pc.dh);
     float asp = tsz.x / tsz.y;
-    float d0 = dep(tuv);
+    float d0 = dep_edge(tuv);
+    float ui = hud_at(tuv);
     // fixed rotated pattern per 4x4 pixel block: noise-free after the upsample, no flicker
     float rot = float((g.x & 3) * 4 + (g.y & 3)) * 0.3927;
     float jit = float(((g.x & 3) * 4 + (g.y & 3)) * 7 % 16) / 16.0;
 
-    // ---- ambient occlusion
+    // ---- ambient occlusion: contact-weighted, HUD is not geometry
     float ao = 1.0;
     if (pc.strength > 0.0) {
         float r = pc.radius * clamp(0.65 + 0.2 * d0, 0.4, 1.6);  // nearer = larger on screen
@@ -90,10 +161,11 @@ void main() {
             vec2 dir = vec2(cos(a), sin(a));
             for (int j = 1; j <= 3; j++) {
                 float f = float(j) / 3.0;
-                float diff = dep(tuv + dir * rr * f) - d0;
+                vec2 q = tuv + dir * rr * f;
+                float diff = dep(q) - d0;
                 // nearer neighbour occludes; huge jumps are silhouettes (no contact): fade out
                 float o = smoothstep(0.04, 0.45, diff) * (1.0 - smoothstep(1.0, 2.0, diff));
-                occ += o * (1.3 - f * 0.9);  // contact-weighted: close occluders dominate (no broad haze)
+                occ += o * (1.3 - f * 0.9) * (1.0 - hud_at(q));
             }
         }
         occ /= 8.0 * 1.9;
@@ -101,7 +173,7 @@ void main() {
     }
 
     vec3 add = vec3(0.0);
-    // ---- bloom: bright parts spread over their surroundings (two rings + centre)
+    // ---- bloom: bright parts spread over their surroundings (HUD highlights do not)
     if (pc.bloom > 0.0) {
         vec3 b = vec3(0.0);
         float wsum = 0.0;
@@ -111,36 +183,33 @@ void main() {
             vec2 o = vec2(cos(a), sin(a) * asp) * sqrt(fr) * 0.045;
             vec3 c = col(tuv + o);
             float w = exp(-3.0 * fr);
-            b += max(c - vec3(0.55), 0.0) * w;  // only the excess of highlights spreads
+            b += max(c - vec3(0.55), 0.0) * w * (1.0 - hud_at(tuv + o));
             wsum += w;
         }
         add += pc.bloom * 1.6 * b / wsum;
     }
     // ---- god rays: light scattered along the line toward a bright distant source; foreground
     // geometry (near depth) between the pixel and the source blocks it -> shafts.
-    // Decay, shaft contrast, strength and colour fitted to real photographs of crepuscular rays
-    // (median over a set of photos: falloff exp(-5.9 r) per frame width, angular shaft contrast
-    // 0.49 (this model: 6.8 / 0.46), scattered light at r = 0.1 about 0.26 of the source, shafts slightly warmer).
+    // Decay, shaft contrast, strength and colour fitted to real photographs of crepuscular rays.
     if (pc.rays > 0.0 && pc.suns > 0.02) {
         vec2 sp = vec2(pc.sunx, pc.suny);
         vec2 dv = sp - tuv;
-        float dist = length(dv * vec2(1.0, 1.0 / asp));
         float acc = 0.0;
         const int N = 24;
         for (int i = 0; i < N; i++) {
             vec2 q = tuv + dv * ((float(i) + 0.5 + (jit - 0.5) * 0.5) / float(N)) * 0.92;
             float sky = smoothstep(0.2, -0.9, dep(q));  // far
-            acc += smoothstep(0.45, 0.9, lum(col(q))) * sky * (1.0 - 0.7 * float(i) / float(N));
+            acc += smoothstep(0.45, 0.9, lum(col(q))) * sky * (1.0 - hud_at(q)) * (1.0 - 0.7 * float(i) / float(N));
         }
         acc = pow(acc / float(N), 1.25);
         float air = smoothstep(1.5, -0.5, d0);  // little air (little in-scatter) in front of near surfaces
         vec3 tint = col(sp) * vec3(1.077, 0.991, 0.937);
         add += pc.rays * pc.suns * 2.9 * acc * air * tint;
     }
-    // ---- reflections on smooth ground: march up the screen for the first thing standing at the
-    // same distance (planar mirror approximation), blend by smoothness and a fresnel-like term
-    float keep = 1.0;
-    if (pc.refl > 0.0) {
+    // ---- reflections on smooth ground: find the contact line of whatever stands on the ground
+    // above this pixel (planar mirror); the colour itself is fetched at full resolution later
+    float keep = 1.0, rw = 0.0, line = 0.0;
+    if (pc.refl > 0.0 && ui < 0.5) {
         float e = 2.0 / tsz.y;
         float gy = dep(tuv + vec2(0.0, e)) - dep(tuv - vec2(0.0, e));  // ground: nearer below
         float gx = dep(tuv + vec2(e / asp, 0.0)) - dep(tuv - vec2(e / asp, 0.0));
@@ -155,67 +224,50 @@ void main() {
                 }
             m /= 9.0; m2 /= 9.0;
             float var = dot(max(m2 - m * m, 0.0), vec3(1.0));
-            float smooth_ = 1.0 - smoothstep(0.006, 0.06, var);
-            // a plane's inverse depth is linear in screen y: walk up along the ground line until
-            // the depth leaves it (the base of whatever stands there), then mirror about that
-            // contact line (planar reflection)
-            float stepv = 1.5 / float(pc.th);
+            float smooth_ = 1.0 - smoothstep(0.006, 0.05, var);
+            // a plane's inverse depth is linear in screen y: walk up one depth texel at a time
+            // until the depth leaves the plane, then bisect for the exact contact line
+            float stepv = 1.0 / float(pc.dh);
             float per = gy / (2.0 * e) * stepv;
             float tol = max(0.08, 2.0 * per);
-            vec3 rc = vec3(0.0);
-            float hit = 0.0;
-            for (int i = 2; i < 64; i++) {
-                float qy = tuv.y - stepv * float(i);
-                if (qy < 0.0) break;
-                if (dep(vec2(tuv.x, qy)) > d0 - per * float(i) + tol) {
+            float hit = 0.0, qy = 0.0;
+            float lo = tuv.y;
+            for (int i = 1; i < 72; i++) {
+                float y = tuv.y - stepv * float(i);
+                if (y < 0.0) break;
+                if (dep(vec2(tuv.x, y)) > d0 - per * float(i) + tol) {
+                    float a = y, b = lo;  // a: off the plane, b: on it
+                    for (int k = 0; k < 5; k++) {
+                        float mid = 0.5 * (a + b);
+                        if (dep(vec2(tuv.x, mid)) > d0 - per * (tuv.y - mid) / stepv + tol) a = mid; else b = mid;
+                    }
+                    qy = 0.5 * (a + b);
                     float ry = 2.0 * qy - tuv.y;
-                    if (ry >= 0.0) {
-                        float ox = 1.5 / float(pc.tw);
-                        rc = (col(vec2(tuv.x - ox, ry)) + col(vec2(tuv.x, ry)) + col(vec2(tuv.x + ox, ry))) / 3.0;
+                    if (ry >= 0.0 && hud_at(vec2(tuv.x, ry)) < 0.5) {
                         hit = 1.0 - smoothstep(0.15, 0.6, tuv.y - qy);
                     }
                     break;
                 }
+                lo = y;
             }
             float fres = 0.25 + 0.75 * smoothstep(0.6, 0.15, tuv.y);  // grazing (far floor) reflects more
-            float w = pc.refl * 0.6 * ground * smooth_ * hit * fres;
-            keep = 1.0 - w;
-            add += w * rc;
+            rw = pc.refl * 0.6 * ground * smooth_ * hit * fres;
+            line = qy;
+            keep = 1.0 - rw;
         }
     }
     vec4 L = vec4(clamp(add, 0.0, 1.0), ao * keep);
+    vec4 R = vec4(rw, line, pc.transpose != 0 ? 1.0 : 0.0, 0.0);
 
-    // ---- only on the 3D scene: HUD / UI is learned as what stays put (with sharp edges)
-    // while the scene behind it moves; it keeps that label while everything stands still
-    ivec2 tq = ivec2(tuv * vec2(pc.tw, pc.th));
-    vec3 c0 = raw(tq, false);
-    float change = 1.0;
+    // ---- temporal stability: where the picture did not change, the per-frame depth estimate's
+    // jitter must not make shadows and reflections swim (moving content takes the new value)
     if (pc.prevok != 0) {
-        vec3 dc = abs(c0 - raw(tq, true));
-        change = max(dc.r, max(dc.g, dc.b));
+        float still = 0.7 * (1.0 - smoothstep(0.004, 0.02, change));
+        L = mix(L, imageLoad(PrevL, g), still);
+        vec4 pr = imageLoad(PrevR, g);
+        if (pr.x > 0.01) R.y = rw > 0.01 ? mix(R.y, pr.y, still) : pr.y;
+        R.x = mix(R.x, pr.x, still);
     }
-    float h = imageLoad(Hud, g).r;
-    if (pc.moving > 0.5 && pc.prevok != 0) {
-        vec3 cx = raw(tq + ivec2(1, 0), false), cy = raw(tq + ivec2(0, 1), false);
-        float edge = max(max(abs(cx - c0).r, abs(cx - c0).g), max(max(abs(cy - c0).r, abs(cy - c0).g), max(abs(cx - c0).b, abs(cy - c0).b)));
-        if (change < 0.012 && edge > 0.06) h = min(1.0, h + 0.1);
-        else if (change > 0.05) h = max(0.0, h - 0.34);
-    }
-    imageStore(Hud, g, vec4(h, 0.0, 0.0, 1.0));
-    // dilate: glyph interiors and outlines next to a learned edge are UI too
-    float hm = h;
-    for (int y = -2; y <= 2; y++)
-        for (int x = -2; x <= 2; x++)
-            hm = max(hm, imageLoad(Hud, clamp(g + ivec2(x, y), ivec2(0), ivec2(pc.aw, pc.ah) - 1)).r * (abs(x) + abs(y) <= 2 ? 1.0 : 0.6));
-    float ui = smoothstep(0.35, 0.75, hm);
-
-    // ---- temporal stability: where the picture did not change, the per-frame depth
-    // estimate's jitter must not make shadows and reflections swim -- keep most of the
-    // previous frame's lighting there (moving content takes the new value at once)
-    if (pc.prevok != 0) {
-        float still = 1.0 - smoothstep(0.004, 0.02, change);  // truly unchanged only: no trails behind moving things
-        L = mix(L, imageLoad(PrevL, g), 0.7 * still);
-    }
-    // stored un-gated (the history stays valid); gating applied on output via alpha below
     imageStore(Ao, g, mix(L, vec4(0.0, 0.0, 0.0, 1.0), ui));
+    imageStore(Rf, g, vec4(R.x * (1.0 - ui), R.yzw));
 }

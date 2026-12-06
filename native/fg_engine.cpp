@@ -137,7 +137,7 @@ struct PcDpack {
     float isx, isy;
 };
 struct PcAo {
-    int32_t aw, ah, transpose, dw, dh, tw, th, pad0;
+    int32_t aw, ah, transpose, dw, dh, tw, th, mode;
     float radius, strength, bloom, rays, refl, sunx, suny, suns;
     float moving;
     int32_t prevok;
@@ -217,6 +217,8 @@ struct FgSwapchain {
     uint32_t aow = 0, aoh = 0;     // AO image (game orientation)
     Buf dpk[S], dout[S];
     Img aoImg[S];
+    Img rfImg[S];  // reflections: weight, mirror line, axis (full-res colour fetched in the warp)
+    Buf sunGrid;   // HUD likelihood at the CPU sun-search grid
     Img hudImg;  // persistent HUD/UI likelihood (lighting only on the 3D scene)
     Pipe pDpack, pAo;
     VkShaderModule lmod[2]{};
@@ -471,7 +473,7 @@ bool make_warp(FgSwapchain *s, VkShaderModule vs, VkShaderModule fs) {
     rci.dependencyCount = 1;
     rci.pDependencies = &dep;
     if (f.CreateRenderPass(s->dev, &rci, nullptr, &s->rp) != VK_SUCCESS) return false;
-    if (!make_layout(s, s->pWarp, "cccccbccc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
+    if (!make_layout(s, s->pWarp, "cccccbccccc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
 
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -825,7 +827,8 @@ bool setup(FgSwapchain *s) {
             s->sWarp[b][p] = alloc_set(s, s->pWarp);
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->dummyFlow), C(s->dummyMask),
-                       SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->dummyMask), C(s->dummyMask)});
+                       SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->dummyMask), C(s->dummyMask), C(s->dummyFlow),
+                       C(s->dummyFlow)});
         }
     }
 
@@ -984,7 +987,8 @@ bool setup_npu(FgSwapchain *s) {
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->npuFlow[p]), C(s->npuMask[p]),
                        SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->light ? s->aoImg[a] : s->dummyMask),
-                       C(s->light ? s->aoImg[b] : s->dummyMask)});
+                       C(s->light ? s->aoImg[b] : s->dummyMask), C(s->light ? s->rfImg[a] : s->dummyFlow),
+                       C(s->light ? s->rfImg[b] : s->dummyFlow)});
         }
     }
     for (int p = 0; p < 2; p++) {
@@ -1018,6 +1022,12 @@ static void find_sun(FgSwapchain *s, int slot, const _Float16 *rgb, const _Float
     const int tw = s->ltw, th = s->lth, dw = s->ldw, dh = s->ldh;
     const int GX = 48, GY = 20;
     double sx = 0, sy = 0, sw = 0;
+    if (s->sunGrid.map && !s->sunGrid.coherent) {
+        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        r.memory = s->sunGrid.mem;
+        r.size = VK_WHOLE_SIZE;
+        s->f->InvalidateMappedMemoryRanges(s->dev, 1, &r);
+    }
     for (int gy = 0; gy < GY; gy++)
         for (int gx = 0; gx < GX; gx++) {
             float u = (gx + 0.5f) / GX, v = (gy + 0.5f) / GY;
@@ -1025,7 +1035,8 @@ static void find_sun(FgSwapchain *s, int slot, const _Float16 *rgb, const _Float
             const _Float16 *c = rgb + ((size_t)y * tw + x) * 3;
             float l = 0.2126f * (float)c[0] + 0.7152f * (float)c[1] + 0.0722f * (float)c[2];
             float d = (float)dep[(size_t)(int)(v * dh) * dw + (int)(u * dw)];
-            float w = std::max(l - 0.70f, 0.0f) * (d < -0.4f ? 1.0f : 0.0f);  // 0.82 lit only ~5% of game frames
+            float hud = s->sunGrid.map ? ((const volatile float *)s->sunGrid.map)[gy * GX + gx] : 0.0f;
+            float w = std::max(l - 0.70f, 0.0f) * (d < -0.4f ? 1.0f : 0.0f) * (1.0f - hud);  // HUD is no source
             sx += w * u; sy += w * v; sw += w;
         }
     float st = std::min(1.0f, (float)(sw / (GX * GY * 0.012)));
@@ -1088,28 +1099,32 @@ bool setup_light(FgSwapchain *s) {
     s->lmod[0] = make_module(s, k_dpack_comp, sizeof(k_dpack_comp));
     s->lmod[1] = make_module(s, k_ao_comp, sizeof(k_ao_comp));
     if (!make_compute(s, s->pDpack, s->lmod[0], "cb", sizeof(PcDpack)) ||
-        !make_compute(s, s->pAo, s->lmod[1], "bsbbss", sizeof(PcAo)))
+        !make_compute(s, s->pAo, s->lmod[1], "bsbbssssb", sizeof(PcAo)))
         return false;
     const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (int i = 0; i < S; i++) {
         if (!make_buf(s, s->dpk[i], (di.in_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true) ||
             !make_buf(s, s->dout[i], (di.out_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false) ||
-            !make_img(s, s->aoImg[i], s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su))
+            !make_img(s, s->aoImg[i], s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su) ||
+            !make_img(s, s->rfImg[i], s->aow, s->aoh, VK_FORMAT_R16G16B16A16_SFLOAT, su))
             return false;
         s->sDpack[i] = alloc_set(s, s->pDpack);
         write_set(s, s->sDpack[i], {C(s->hist[i]), SB(s->dpk[i])});
     }
-    if (!make_img(s, s->hudImg, s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su)) return false;
+    if (!make_img(s, s->hudImg, s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su) ||
+        !make_buf(s, s->sunGrid, 48 * 20 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false))
+        return false;
+    memset(s->sunGrid.map, 0, 48 * 20 * 4);
     for (int i = 0; i < S; i++) {
         const int pv = (i + S - 1) % S;
         s->sAo[i] = alloc_set(s, s->pAo);
         write_set(s, s->sAo[i], {SB(s->dout[i]), SI(s->aoImg[i]), SB(s->dpk[i]), SB(s->dpk[pv]), SI(s->hudImg),
-                                 SI(s->aoImg[pv])});
+                                 SI(s->aoImg[pv]), SI(s->rfImg[i]), SI(s->rfImg[pv]), SB(s->sunGrid)});
     }
     VkCommandBuffer cb;
     int k = sub_begin(s, &cb);
-    for (int i = 0; i <= S; i++) {
-        VkImage im = i < S ? s->aoImg[i].img : s->hudImg.img;
+    for (int i = 0; i <= 2 * S; i++) {
+        VkImage im = i < S ? s->aoImg[i].img : i < 2 * S ? s->rfImg[i - S].img : s->hudImg.img;
         img_barrier(s, cb, im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkClearColorValue cv{};  // no lighting, no HUD known yet
@@ -1129,7 +1144,7 @@ bool setup_light(FgSwapchain *s) {
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->tw ? s->npuFlow[p] : s->dummyFlow),
                        C(s->tw ? s->npuMask[p] : s->dummyMask), SB(s->stats), C(s->hist[(b + S - 2) % S]),
-                       C(s->aoImg[a]), C(s->aoImg[b])});
+                       C(s->aoImg[a]), C(s->aoImg[b]), C(s->rfImg[a]), C(s->rfImg[b])});
     }
     s->light_thread = std::thread(light_worker, s);
     LOGI("fg: neural lighting on (depth %dx%d -> %dx%d, AO %ux%u)", s->ltw, s->lth, s->ldw, s->ldh, s->aow, s->aoh);
@@ -1181,8 +1196,13 @@ void light_service(FgSwapchain *s) {
                 s->ao_seq[(i + S - 1) % S] + 1 == d ? 1 : 0};
         s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.pipe);
         s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.layout, 0, 1, &s->sAo[i], 0, nullptr);
-        s->f->CmdPushConstants(cb, s->pAo.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        s->f->CmdDispatch(cb, groups(s->aow, 16), groups(s->aoh, 8), 1);
+        // HUD learning, its dilation, then the lighting (each pass sees the previous one's writes)
+        for (int m : {0, 2, 1}) {
+            pc.mode = m;
+            s->f->CmdPushConstants(cb, s->pAo.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            s->f->CmdDispatch(cb, groups(s->aow, 16), groups(s->aoh, 8), 1);
+            if (m != 1) barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
         barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         s->ao_sub[i] = sub_end(s, k, 0, nullptr, nullptr, 0, nullptr);
         s->ao_seq[i] = d;
@@ -2339,7 +2359,11 @@ void fg_swapchain_destroy(FgSwapchain *s) {
         free_buf(s, s->dpk[i]);
         free_buf(s, s->dout[i]);
         free_img(s, s->aoImg[i]);
-        if (i == 0) free_img(s, s->hudImg);
+        free_img(s, s->rfImg[i]);
+        if (i == 0) {
+            free_img(s, s->hudImg);
+            free_buf(s, s->sunGrid);
+        }
     }
     for (VkShaderModule m : s->lmod)
         if (m) f.DestroyShaderModule(dev, m, nullptr);

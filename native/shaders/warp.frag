@@ -20,7 +20,9 @@ layout(binding = 5, std430) readonly buffer Stats { uint s[]; } stats;
 layout(binding = 6) uniform mediump sampler2D Prev;
 // neural lighting (experimental): AO of frames A and B (1 = unoccluded), game orientation
 layout(binding = 7) uniform mediump sampler2D AoA;
-layout(binding = 8) uniform mediump sampler2D AoB;  // a third frame (before A) for the static-overlay lock
+layout(binding = 8) uniform mediump sampler2D AoB;
+layout(binding = 9) uniform sampler2D RfA;   // reflection: weight, mirror line, axis
+layout(binding = 10) uniform sampler2D RfB;  // a third frame (before A) for the static-overlay lock
 
 layout(push_constant) uniform P {
     vec2 inv_size;
@@ -254,14 +256,12 @@ vec3 to_hdr(vec3 c) {
     return (pc.flags & 256) != 0 ? srgb_to_linear(sig) : sig;
 }
 
-// 4096: multiply ambient occlusion; it moves with the same vectors as the colours, so a
-// generated frame's shading matches its own content. 16384: A's AO not available (use B's).
-// 32768: B's not ready in time (use A's, the previous frame's) so the lighting never blinks.
 // joint bilateral upsample: the lighting is computed at a low resolution; each of the four
 // surrounding lighting texels counts only as far as the full-resolution colour at its centre
-// matches this pixel's colour, so shadows and reflections stop at object outlines instead of
-// bleeding over them as a soft haze
-vec4 lit_up(mediump sampler2D Lt, mediump sampler2D Col, vec2 pos) {
+// matches this pixel's colour, so shadows stop at object outlines instead of bleeding over them.
+// The reflection's mirror line is averaged over the reflecting texels only.
+vec4 g_rf;
+vec4 lit_up(mediump sampler2D Lt, sampler2D Rt, mediump sampler2D Col, vec2 pos) {
     vec2 ls = vec2(textureSize(Lt, 0));
     vec2 uv = pos * pc.inv_size;
     vec3 cp = texture(Col, uv).rgb;
@@ -269,7 +269,7 @@ vec4 lit_up(mediump sampler2D Lt, mediump sampler2D Col, vec2 pos) {
     ivec2 i0 = ivec2(floor(x));
     vec2 f = x - vec2(i0);
     vec4 acc = vec4(0.0);
-    float wsum = 0.0;
+    float wsum = 0.0, rx = 0.0, ry = 0.0, rws = 0.0, rz = 0.0;
     for (int k = 0; k < 4; k++) {
         ivec2 o = ivec2(k & 1, k >> 1);
         ivec2 q = clamp(i0 + o, ivec2(0), ivec2(ls) - 1);
@@ -279,9 +279,26 @@ vec4 lit_up(mediump sampler2D Lt, mediump sampler2D Col, vec2 pos) {
         float wc = exp(-14.0 * (d.r + d.g + d.b));
         float w = wb * wc + 1e-4 * wb;
         acc += texelFetch(Lt, q, 0) * w;
+        vec4 r = texelFetch(Rt, q, 0);
+        rx += r.x * w;
+        ry += r.y * r.x * w;
+        rws += r.x * w;
+        rz = r.z;
         wsum += w;
     }
+    g_rf = vec4(rx / wsum, rws > 1e-5 ? ry / rws : 0.0, rz, 0.0);
     return acc / wsum;
+}
+
+// reflection colour: the full-resolution frame mirrored about the contact line (sharp)
+vec3 refl_col(mediump sampler2D Col, vec2 pos) {
+    vec2 guv = pos * pc.inv_size;
+    vec2 m = guv;
+    if (g_rf.z > 0.5) m.x = 2.0 * g_rf.y - guv.x;  // tensor y is game x
+    else m.y = 2.0 * g_rf.y - guv.y;
+    vec2 px = g_rf.z > 0.5 ? vec2(0.0, pc.inv_size.y) : vec2(pc.inv_size.x, 0.0);  // slight roughness across
+    vec3 c = (texture(Col, m).rgb * 2.0 + texture(Col, m + px).rgb + texture(Col, m - px).rgb) * 0.25;
+    return (pc.flags & 256) != 0 ? c : srgb_to_linear(c);
 }
 
 // 4096: lighting; it moves with the same vectors as the colours, so a generated frame's
@@ -291,14 +308,17 @@ void apply_ao() {
     vec2 p = gl_FragCoord.xy;
     bool useA = (pc.flags & 32768) != 0 || ((pc.flags & 16384) == 0 && g_wb < 0.5);
     // the nearer frame's lighting only: blending two frames' shadows would draw them twice
-    vec4 l = useA ? lit_up(AoA, A, p + g_fa) : lit_up(AoB, B, p + g_fb);  // a: multiplier, rgb: added light
+    vec2 q = useA ? p + g_fa : p + g_fb;
+    vec4 l = useA ? lit_up(AoA, RfA, A, q) : lit_up(AoB, RfB, B, q);  // a: multiplier, rgb: added light
+    vec3 add = l.rgb;
+    if (g_rf.x > 0.003) add += g_rf.x * (useA ? refl_col(A, q) : refl_col(B, q));
     if ((pc.flags & 8192) != 0) {  // debug: the lighting alone on grey
-        outColor.rgb = linear_to_srgb(vec3(0.18) * l.a + l.rgb);
+        outColor.rgb = linear_to_srgb(vec3(0.18) * l.a + l.rgb + vec3(0.0, g_rf.x, 0.0));
         if ((pc.flags & 256) != 0) outColor.rgb = srgb_to_linear(outColor.rgb);
         return;
     }
-    if ((pc.flags & 256) != 0) outColor.rgb = outColor.rgb * l.a + l.rgb;  // linear view
-    else outColor.rgb = linear_to_srgb(srgb_to_linear(clamp(outColor.rgb, 0.0, 1.0)) * l.a + l.rgb);
+    if ((pc.flags & 256) != 0) outColor.rgb = outColor.rgb * l.a + add;  // linear view
+    else outColor.rgb = linear_to_srgb(srgb_to_linear(clamp(outColor.rgb, 0.0, 1.0)) * l.a + add);
 }
 
 void main() {
