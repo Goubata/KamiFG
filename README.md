@@ -107,6 +107,7 @@ flowchart TB
 - **HDR モード** (アプリごと・オン/オフ): SDR 映像を HDR (HLG / BT.2020) に変換し、起動中だけ画面を HDR 表示に。
   白の明るさ (ペーパーホワイト)・ピーク輝度・ハイライトの伸び・ガンマ・コントラスト (S 字)・彩度を調整可能。
   パネルの対応に合わせて HLG / HDR10 (PQ) を自動選択
+  補間をしていない時も常に HDR。ゲーム中は HUD をタップして HDR をリアルタイム調整・保存
 - **エラスティック・タイムライン** (独自): ゲームが一瞬引っかかったとき、止まった後に動きを飛ばさず、少し速めて (1.25 倍) なめらかに追いつく
 - **ちらつき抑制** (任意): 実フレーム 2 枚の間で生成する全フレームに同じ動きの選択を使い、生成フレーム同士のちらつきを抑える
 - **NPU ランタイムの自動選択**: 端末内蔵の QNN を優先し、アプリからの利用を拒否する機種では同梱の QAIRT で再試行
@@ -161,7 +162,7 @@ flowchart LR
   intact over fast-moving scenery. Quality: sharp Catmull-Rom resampling; Ultra: patch-consistency
   selection.
 - **Efficiency**: still-pixel fast path, static-scene skip, confidence-gated NPU, thermal-aware load.
-- **OpenGL ES** (zero-copy AImageReader → Vulkan), per-app **HDR mode** (SDR → HLG/BT.2020),
+- **OpenGL ES** (zero-copy AImageReader → Vulkan), per-app **HDR mode** (SDR → HLG/BT.2020, also while nothing is generated; live tuning from the HUD),
   (HLG or HDR10/PQ by panel) with paper white, peak, highlight boost, gamma, contrast and saturation controls, per-app **refresh-rate lock** (VRR off), **HUD** with source/output fps and power, in-app updates.
 - **Elastic timeline**: after a game hitch, motion eases back in (runs 1.25x until caught up) instead
   of skipping ahead.

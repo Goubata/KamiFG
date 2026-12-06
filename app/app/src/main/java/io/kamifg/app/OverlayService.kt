@@ -114,9 +114,14 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT,
         )
         var dx = 0f; var dy = 0f
+        var downX = 0f; var downY = 0f
         tv.setOnTouchListener { v, e ->
             when (e.action) {
-                MotionEvent.ACTION_DOWN -> { dx = lp.x - e.rawX; dy = lp.y - e.rawY }
+                MotionEvent.ACTION_DOWN -> { dx = lp.x - e.rawX; dy = lp.y - e.rawY; downX = e.rawX; downY = e.rawY }
+                MotionEvent.ACTION_UP -> {
+                    // a tap (not a drag) opens / closes the live HDR panel
+                    if (abs(e.rawX - downX) < 24 && abs(e.rawY - downY) < 24) togglePanel()
+                }
                 MotionEvent.ACTION_MOVE -> {
                     val sx = if ((lp.gravity and Gravity.END) == Gravity.END) -1 else 1
                     val sy = if ((lp.gravity and Gravity.BOTTOM) == Gravity.BOTTOM) -1 else 1
@@ -135,6 +140,146 @@ class OverlayService : Service() {
         placeAgain(tv)
         running = true
         thread(name = "kfg-hud", isDaemon = true) { poll() }
+    }
+
+    // ---------------------------------------------------------------- live HDR panel
+    @Volatile private var curPkg: String? = null
+    private var panel: android.view.View? = null
+    private val liveSh = RootShell()
+    private val liveLock = Object()
+    @Volatile private var livePending: String? = null
+    private var liveThread: Thread? = null
+
+    /** Sends the values to the running game (setprop, read by the hook in the game). */
+    private fun pushLive(pkg: String, c: Conf) {
+        val v = "${if (c.hdr) 1 else 0} ${c.hdrPeak} ${c.hdrWhite} ${c.hdrBoost} ${c.hdrGamma} ${c.hdrContrast} ${c.hdrSat}"
+        synchronized(liveLock) {
+            livePending = "setprop debug.kamifg.hdr_pkg $pkg; setprop debug.kamifg.hdr '$v'"
+            liveLock.notifyAll()
+        }
+        if (liveThread == null) liveThread = thread(name = "kfg-hdr-live", isDaemon = true) {
+            while (true) {
+                val cmd = synchronized(liveLock) {
+                    while (livePending == null) liveLock.wait()
+                    livePending.also { livePending = null }
+                }
+                liveSh.exec(cmd!!)  // coalesces: only the newest slider position is sent
+            }
+        }
+    }
+
+    private fun togglePanel() {
+        panel?.let { closePanel(); return }
+        val pkg = curPkg ?: return
+        thread {
+            val g = Store.global()
+            val saved = Store.apps(g)[pkg] ?: return@thread
+            ui.post { if (panel == null) showPanel(pkg, saved) }
+        }
+    }
+
+    private fun closePanel() {
+        panel?.let { getSystemService(WindowManager::class.java).removeView(it) }
+        panel = null
+    }
+
+    private fun showPanel(pkg: String, saved: Conf) {
+        val dp = resources.displayMetrics.density
+        var cur = saved
+        var dirty = false
+        val root = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            background = GradientDrawable().apply { cornerRadius = 20 * dp; setColor(0xE6101418.toInt()) }
+            setPadding((16 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
+        }
+        fun label(t: String, size: Float = 13f, color: Int = Color.WHITE) = TextView(this).apply {
+            text = t; textSize = size; setTextColor(color)
+        }
+        root.addView(label(tr("HDR 調整 (リアルタイム)", "HDR tuning (live)"), 15f).apply { typeface = Typeface.DEFAULT_BOLD })
+        val status = label("", 11f, 0xFF9AA4AE.toInt())
+        root.addView(status)
+        fun changed(n: Conf) {
+            cur = n
+            dirty = true
+            status.text = tr("未保存の変更あり", "unsaved changes")
+            pushLive(pkg, cur)
+        }
+        val onSw = android.widget.Switch(this).apply {
+            text = tr("HDR 出力", "HDR output"); setTextColor(Color.WHITE); isChecked = cur.hdr
+            setOnCheckedChangeListener { _, on -> changed(cur.copy(hdr = on)) }
+        }
+        root.addView(onSw)
+        val sliders = ArrayList<() -> Unit>()  // refresh from `cur` (revert)
+        fun slider(name: String, min: Int, max: Int, step: Int, get: (Conf) -> Int, set: (Conf, Int) -> Conf,
+                   fmt: (Int) -> String) {
+            val t = label("", 12f)
+            val sb = android.widget.SeekBar(this).apply { this.max = (max - min) / step }
+            fun show() { t.text = "$name  ${fmt(get(cur))}" }
+            fun load() { sb.progress = ((get(cur).coerceIn(min, max) - min) / step); show() }
+            sb.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(b: android.widget.SeekBar, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    changed(set(cur, min + p * step)); show()
+                }
+                override fun onStartTrackingTouch(b: android.widget.SeekBar) {}
+                override fun onStopTrackingTouch(b: android.widget.SeekBar) {}
+            })
+            root.addView(t); root.addView(sb, android.widget.LinearLayout.LayoutParams(-1, -2))
+            load(); sliders.add(::load)
+        }
+        val peakMax = saved.hdrPanel.coerceIn(400, 10000)
+        slider(tr("白の明るさ", "SDR white"), 50, 2000, 10, { it.hdrWhite }, { c, v -> c.copy(hdrWhite = v, hdrPeak = maxOf(c.hdrPeak, v)) }, { "$it nits" })
+        slider(tr("ピーク", "Peak"), 100, peakMax, 50, { it.hdrPeak }, { c, v -> c.copy(hdrPeak = maxOf(v, c.hdrWhite)) }, { "$it nits" })
+        slider(tr("ハイライト強調", "Highlight boost"), 0, 100, 5, { it.hdrBoost }, { c, v -> c.copy(hdrBoost = v) }, { "$it %" })
+        // leftmost position = the sRGB curve (stored as 0)
+        slider(tr("ガンマ", "Gamma"), 140, 300, 5, { if (it.hdrGamma <= 0) 140 else it.hdrGamma },
+            { c, v -> c.copy(hdrGamma = if (v < 150) 0 else v) }, { if (it < 150) "sRGB" else "%.2f".format(it / 100.0) })
+        slider(tr("コントラスト", "Contrast"), 50, 150, 5, { it.hdrContrast }, { c, v -> c.copy(hdrContrast = v) }, { "$it %" })
+        slider(tr("彩度", "Saturation"), 50, 150, 5, { it.hdrSat }, { c, v -> c.copy(hdrSat = v) }, { "$it %" })
+        var base = saved
+        val row = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
+        fun button(t: String, act: () -> Unit) = android.widget.Button(this).apply {
+            text = t; isAllCaps = false; setOnClickListener { act() }
+        }.also { row.addView(it, android.widget.LinearLayout.LayoutParams(0, -2, 1f)) }
+        button(tr("保存", "Save")) {
+            val toSave = cur
+            status.text = tr("保存中…", "saving…")
+            thread {
+                // merge into the file as it is now (other settings may have changed meanwhile)
+                val g = Store.global()
+                val latest = Store.apps(g)[pkg] ?: base
+                val ok = Store.saveApp(pkg, latest.copy(hdr = toSave.hdr, hdrPeak = toSave.hdrPeak, hdrWhite = toSave.hdrWhite,
+                    hdrBoost = toSave.hdrBoost, hdrGamma = toSave.hdrGamma, hdrContrast = toSave.hdrContrast, hdrSat = toSave.hdrSat))
+                ui.post {
+                    if (ok) { base = toSave; dirty = false }
+                    status.text = if (ok) tr("保存しました (次回起動時も適用)", "saved (used on every launch)") else tr("保存に失敗", "save failed")
+                }
+            }
+        }
+        button(tr("元に戻す", "Revert")) {
+            cur = base; dirty = false
+            onSw.isChecked = cur.hdr
+            sliders.forEach { it() }
+            dirty = false
+            status.text = tr("保存した値に戻しました", "reverted to saved")
+            pushLive(pkg, cur)
+        }
+        button(tr("閉じる", "Close")) {
+            if (dirty) pushLive(pkg, base)  // unsaved changes are discarded
+            closePanel()
+        }
+        root.addView(row)
+        val scroll = android.widget.ScrollView(this).apply { addView(root) }
+        val plp = WindowManager.LayoutParams(
+            (340 * dp).toInt(), WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply { gravity = Gravity.CENTER_VERTICAL or Gravity.END; x = (16 * dp).toInt() }
+        getSystemService(WindowManager::class.java).addView(scroll, plp)
+        panel = scroll
+        status.text = if (saved.hdr) tr("スライダーを動かすとゲームに即反映", "changes apply to the game at once")
+            else tr("HDR はオフです (スイッチでオン)", "HDR is off (turn on with the switch)")
     }
 
     private fun foreground(): String? {
@@ -226,6 +371,7 @@ class OverlayService : Service() {
         while (running) {
             if (tick++ % 4 == 0) lastPkg = foreground()
             val pkg = lastPkg
+            curPkg = pkg
             val s = pkg?.let { if (it.matches(Regex("[A-Za-z0-9._]+"))) Store.stats(it, sh) else null }
             val live = s != null && (s["age"]?.toIntOrNull() ?: 99) <= 2
             if (live) {
@@ -251,6 +397,7 @@ class OverlayService : Service() {
                     if (text != null) { v.text = text; v.visibility = android.view.View.VISIBLE }
                     else v.visibility = android.view.View.GONE
                 }
+                if (text == null && panel != null) closePanel()  // the game left
             }
             Thread.sleep(500)
         }
@@ -258,9 +405,11 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         running = false
+        closePanel()
         view?.let { getSystemService(WindowManager::class.java).removeView(it) }
         view = null
         sh.close()
+        liveSh.close()
         isRunning = false
         super.onDestroy()
     }

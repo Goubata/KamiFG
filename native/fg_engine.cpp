@@ -13,6 +13,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <sys/system_properties.h>
+// exported by bionic, declared only in the private header
+extern "C" uint32_t __system_property_serial(const prop_info *pi);
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -154,6 +157,8 @@ struct FgSwapchain {
     VkExtent2D ext{};
     ANativeWindow *win = nullptr;
     bool srgb = false;
+    uint32_t hdr_live_serial = 0;  // last seen serial of debug.kamifg.hdr (0 = not read yet)
+    bool hdr_live_seen = false;
     int hdr_on = -1;            // dataspace currently set by us (-1 = untouched)
     int32_t ds_orig = -1;       // the window's dataspace before HDR
     bool ok = false;
@@ -1243,7 +1248,7 @@ VkResult present_real(FgSwapchain *s, Frame &fr, int64_t desired) {
 // Draws the frame at time t between real frames a and b and presents it. The target is
 // `canvas` (an application image we still hold: its content already lives in history)
 // or, when none is pending, a freshly acquired image.
-bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desired, Frame *canvas) {
+bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desired, Frame *canvas, bool copy = false) {
     auto &f = *s->f;
     const FgConfig &cfg = s->cfg;
     uint32_t idx = 0;
@@ -1274,7 +1279,7 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
     int par = (int)(b.seq & 1);
     bool npu_valid = false;
     bool decoded_now = false;
-    if (s->npu_on && s->npu && s->npu->calibrated() && s->npu->trusted() && cfg.engine != FG_ENGINE_GPU &&
+    if (!copy && s->npu_on && s->npu && s->npu->calibrated() && s->npu->trusted() && cfg.engine != FG_ENGINE_GPU &&
         s->npu_done_seq[par].load() == b.seq) {
         npu_valid = true;
         if (s->npu_decoded_seq[par] != b.seq) {
@@ -1311,7 +1316,7 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
             decoded_now = true;
             s->st.npu_used++;
         }
-    } else if (s->npu_on && s->npu && s->npu->trusted()) {
+    } else if (!copy && s->npu_on && s->npu && s->npu->trusted()) {
         s->st.npu_late++;
     }
     barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
@@ -1360,6 +1365,7 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
         pw.hdr_tf = cfg.hdr_tf ? 1 : 0;
     }
     if (s->srgb) flags |= 256;
+    if (copy) flags = 2048 | (flags & (128 | 256));
     pw.flags = flags;
     pw.gw = (int32_t)s->gw[s->jf];
     pw.gh = (int32_t)s->gh[s->jf];
@@ -1461,7 +1467,7 @@ void hdr_set(FgSwapchain *s, bool on) {
     if ((int)on == s->hdr_on) return;
     if (!s->win) {
         if (on) LOGW("fg: HDR requested but the game's window is unknown");
-        s->hdr_on = on ? 1 : 0;
+        s->hdr_on = on ? -2 : 0;  // -2: failed, do not retry or convert
         return;
     }
     // called directly (libnativewindow, API 28+): a dlsym(RTLD_DEFAULT) lookup fails in game
@@ -1474,7 +1480,55 @@ void hdr_set(FgSwapchain *s, bool on) {
     int32_t r = setDs(s->win, on ? ds : s->ds_orig);
     LOGI("fg: HDR output %s (%s, dataspace 0x%x, rc %d)", on ? "on" : "off", s->cfg.hdr_tf ? "PQ" : "HLG",
          on ? ds : s->ds_orig, r);
-    s->hdr_on = on ? 1 : 0;
+    s->hdr_on = on ? (r == 0 ? 1 : -2) : 0;  // a refused dataspace must not get converted pixels
+}
+
+// Live HDR tuning from the in-game panel: the app (root) writes
+//   debug.kamifg.hdr_pkg = <package>,  debug.kamifg.hdr = "on peak white boost gamma contrast sat"
+// and every running game polls the property serial (cheap, no IPC). A value present before
+// this swapchain started is ignored: the saved per-app settings stay authoritative.
+void hdr_live(FgSwapchain *s) {
+    static const prop_info *pi = nullptr;
+    static const prop_info *pk = nullptr;
+    static int64_t next_find = 0;
+    if (!pi) {
+        const int64_t t = now_ns();
+        if (t < next_find) return;
+        next_find = t + 1000000000LL;
+        pi = __system_property_find("debug.kamifg.hdr");
+    }
+    if (!pi) {
+        s->hdr_live_seen = true;  // created later = new value
+        return;
+    }
+    uint32_t serial = __system_property_serial(pi);
+    if (!s->hdr_live_seen) {
+        s->hdr_live_seen = true;
+        s->hdr_live_serial = serial;
+        return;
+    }
+    if (serial == s->hdr_live_serial) return;
+    s->hdr_live_serial = serial;
+    if (!pk) pk = __system_property_find("debug.kamifg.hdr_pkg");
+    char pkg[PROP_VALUE_MAX] = {}, val[PROP_VALUE_MAX] = {};
+    if (!pk) return;
+    __system_property_read_callback(pk, [](void *c, const char *, const char *v, uint32_t) {
+        strncpy((char *)c, v, PROP_VALUE_MAX - 1); }, pkg);
+    if (strcmp(pkg, s->cfg.package) != 0) return;
+    __system_property_read_callback(pi, [](void *c, const char *, const char *v, uint32_t) {
+        strncpy((char *)c, v, PROP_VALUE_MAX - 1); }, val);
+    int on, peak, white, boost, gamma, contrast, sat;
+    if (sscanf(val, "%d %d %d %d %d %d %d", &on, &peak, &white, &boost, &gamma, &contrast, &sat) != 7) return;
+    FgConfig &c = s->cfg;
+    c.hdr = on ? 1 : 0;
+    c.hdr_peak = std::clamp(peak, 100, 10000);
+    c.hdr_white = std::clamp(white, 50, 2000);
+    c.hdr_boost = std::clamp(boost, 0, 100);
+    c.hdr_gamma = gamma <= 0 ? 0 : std::clamp(gamma, 150, 300);
+    c.hdr_contrast = std::clamp(contrast, 50, 150);
+    c.hdr_sat = std::clamp(sat, 50, 150);
+    LOGI("fg: HDR live %s peak %d white %d boost %d gamma %d contrast %d sat %d", c.hdr ? "on" : "off", c.hdr_peak,
+         c.hdr_white, c.hdr_boost, c.hdr_gamma, c.hdr_contrast, c.hdr_sat);
 }
 
 void vote_frame_rate(FgSwapchain *s) {
@@ -1622,7 +1676,9 @@ void pacer_main(FgSwapchain *s) {
                 if (fr.slot >= 0) {
                     lk.unlock();
                     Frame *pv = s->frames.size() >= 2 ? &s->frames[s->frames.size() - 2] : nullptr;
-                    if (pv && pv->slot >= 0 && pv->seq + 1 == fr.seq) submit_flow(s, *pv, fr);
+                    // HDR without generation: only the conversion runs, no motion search
+                    const bool flow_needed = s->fg_mode || s->want_since || !s->cfg.hdr;
+                    if (flow_needed && pv && pv->slot >= 0 && pv->seq + 1 == fr.seq) submit_flow(s, *pv, fr);
                     else consume_capture(s, fr);
                     lk.lock();
                 }
@@ -1649,6 +1705,8 @@ void pacer_main(FgSwapchain *s) {
             if ((s->refresh_t / 500000000LL) % 4 == 0) thermal_update(s);
         }
 
+        hdr_live(s);  // in-game HDR panel (one atomic read per loop when unchanged)
+
         // ---- mode decision (hysteresis)
         O = output_period(s);
         double src = s->D ? 1e9 / s->D : 0;
@@ -1660,9 +1718,12 @@ void pacer_main(FgSwapchain *s) {
         else if (cfg.passthrough_above) want = s->fg_mode ? src < out * 0.97 : src < out * 0.9;
         else want = src < out * 0.995;
         if (cfg.mode == FG_MODE_MULTIPLIER && s->D && now - s->last_t_app <= 250000000LL) want = s->result.load() >= 0;
-        // HDR: every frame must pass the converting output pass (no SDR/HDR flips)
-        if (cfg.hdr && s->result.load() >= 0 && s->D && now - s->last_t_app <= 250000000LL) want = true;
-        s->capture_on = want || s->fg_mode;
+        // HDR is independent of generation: switched on once and kept for the swapchain's
+        // life; while nothing is generated every real frame passes the conversion alone
+        if (cfg.hdr && (s->hdr_on == -1 || s->hdr_on == 0) && s->result.load() >= 0) hdr_set(s, true);
+        else if (!cfg.hdr && s->hdr_on == 1) hdr_set(s, false);  // switched off live
+        const bool hdr_conv = cfg.hdr && s->hdr_on == 1;
+        s->capture_on = want || s->fg_mode || hdr_conv;
         // time hysteresis: a source rate hovering around the target must not flip the mode
         // every frame (each flip is a visible hitch); only a stalled/failed game switches at once
         if (want != s->fg_mode && !hard_off) {
@@ -1679,14 +1740,17 @@ void pacer_main(FgSwapchain *s) {
             T = 0;
             LOGI("fg: %s (src %.1f fps -> out %.1f fps)", want ? "generating" : "passthrough", src, out);
             if (want) vote_frame_rate(s);
-            if (cfg.hdr) hdr_set(s, want);
         }
         s->st.state = s->fg_mode ? 2 : 1;
 
         if (!s->fg_mode) {
             // passthrough: present everything immediately, keep only the last frame
+            // (HDR: converted on its own application image first)
             for (Frame &fr : s->frames)
-                if (!fr.presented) present_real(s, fr, 0);
+                if (!fr.presented) {
+                    if (!(hdr_conv && fr.slot >= 0 && render_generated(s, fr, fr, 1.0f, 0, &fr, true)))
+                        present_real(s, fr, 0);
+                }
             while (s->frames.size() > 1) s->frames.pop_front();
             s->oldest_needed = s->frames.empty() ? 0 : s->frames.front().seq;
             write_stats(s, now);
@@ -1778,7 +1842,9 @@ void pacer_main(FgSwapchain *s) {
                 static const bool old_behaviour = getenv("KAMIFG_TEST_NORELEASE") != nullptr;
                 if (old_behaviour) break;
 #endif
-                present_real(s, s->frames[0], T);
+                if (!(cfg.hdr && s->hdr_on == 1 && s->frames[0].slot >= 0 &&
+                      render_generated(s, s->frames[0], s->frames[0], 1.0f, T, &s->frames[0], true)))
+                    present_real(s, s->frames[0], T);
                 s->st.released++;
             }
             s->frames.pop_front();
@@ -1898,6 +1964,7 @@ void fg_swapchain_destroy(FgSwapchain *s) {
     s->npu_cv.notify_all();
     if (s->pacer.joinable()) s->pacer.join();
     if (s->npu_thread.joinable()) s->npu_thread.join();
+    if (s->hdr_on == 1) hdr_set(s, false);  // a later SDR swapchain on this window must not stay tagged HDR
     auto &f = *s->f;
     VkDevice dev = s->dev;
     {

@@ -98,6 +98,11 @@ void try_cand(vec2 p, vec2 ua, vec2 ub, float bias, float hint) {
 void synth() {
     vec2 p = gl_FragCoord.xy;
     float t = pc.t;
+    // 2048: HDR conversion of a real frame while nothing is generated (copy, no search)
+    if ((pc.flags & 2048) != 0) {
+        outColor = texture(B, p * pc.inv_size);
+        return;
+    }
 
     if ((pc.flags & 8) != 0) {
         uint n = max(stats.s[pc.stats_base + 2], 1u);
