@@ -66,6 +66,8 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "npu_auto")) c->npu_auto = parse_bool(v);
     else if (!strcmp(k, "stable_select")) c->stable_select = parse_bool(v);
     else if (!strcmp(k, "elastic")) c->elastic = parse_bool(v);
+    else if (!strcmp(k, "accel")) c->accel = parse_bool(v);
+    else if (!strcmp(k, "acq_clock")) c->acq_clock = parse_bool(v);
     else if (!strcmp(k, "ts_gain")) c->ts_gain = atoi(v) < 10 ? 10 : atoi(v) > 100 ? 100 : atoi(v);
 }
 

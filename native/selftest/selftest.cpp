@@ -460,7 +460,10 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
         rbi.renderArea = {{0, 0}, ext};
         vkCmdBeginRenderPass(c, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        float pcv[4] = {(float)t, speed, (float)ext.width, (float)ext.height};
+        // speed < 0: accelerating camera test, scene time g(t) = t + 0.6 sin(2 pi t) / (2 pi)
+        // (the scene speed swings +-60 % once a second); content times are then in g units
+        const double g = speed < 0 ? t + 0.6 * sin(6.283185307 * t) / 6.283185307 : t;
+        float pcv[4] = {(float)g, std::fabs(speed), (float)ext.width, (float)ext.height};
         vkCmdPushConstants(c, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pcv);
         vkCmdDraw(c, 3, 1, 0, 0);
         vkCmdEndRenderPass(c);
@@ -478,7 +481,7 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
         VK(vkQueueSubmit(q, 1, &si, fences[idx]));
         step = 6;
         seq++;
-        content[seq] = t;
+        content[seq] = speed < 0 ? t + 0.6 * sin(6.283185307 * t) / 6.283185307 : t;
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
         pi.pWaitSemaphores = &done[idx];

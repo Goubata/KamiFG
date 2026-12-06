@@ -468,8 +468,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImageKHR(VkDevice dev, VkSwapchainK
     if (!dd) return o_AcquireNextImageKHR(dev, sc, timeout, sem, fence, idx);
     ScInfo si;
     if (!sc_info(sc, &si) || !si.fs) return dd->fn.AcquireNextImageKHR(dev, sc, timeout, sem, fence, idx);
-    return sliced_acquire(si.fs, timeout,
-                          [&](uint64_t slice) { return dd->fn.AcquireNextImageKHR(dev, sc, slice, sem, fence, idx); });
+    const int64_t t0 = mono_ns();
+    VkResult r = sliced_acquire(si.fs, timeout,
+                                [&](uint64_t slice) { return dd->fn.AcquireNextImageKHR(dev, sc, slice, sem, fence, idx); });
+    if (r >= 0 && r != VK_TIMEOUT && r != VK_NOT_READY) fg_note_acquire(si.fs, *idx, t0);
+    return r;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx) {
@@ -477,11 +480,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_AcquireNextImage2KHR(VkDevice dev, const VkAcq
     if (!dd || !dd->fn.AcquireNextImage2KHR) return o_AcquireNextImage2KHR(dev, ai, idx);
     ScInfo si;
     if (!sc_info(ai->swapchain, &si) || !si.fs) return dd->fn.AcquireNextImage2KHR(dev, ai, idx);
-    return sliced_acquire(si.fs, ai->timeout, [&](uint64_t slice) {
+    const int64_t t0 = mono_ns();
+    VkResult r = sliced_acquire(si.fs, ai->timeout, [&](uint64_t slice) {
         VkAcquireNextImageInfoKHR a = *ai;
         a.timeout = slice;
         return dd->fn.AcquireNextImage2KHR(dev, &a, idx);
     });
+    if (r >= 0 && r != VK_TIMEOUT && r != VK_NOT_READY) fg_note_acquire(si.fs, *idx, t0);
+    return r;
 }
 
 void note_path(int k, const char *what, VkQueue q, const VkPresentInfoKHR *pi) {

@@ -133,6 +133,7 @@ struct Frame {
     uint64_t seq = 0;
     int64_t t_app = 0;   // CPU time of the present call
     int64_t t_s = 0;     // smoothed source timestamp
+    int64_t dts = 0;     // t_s - previous frame's t_s (0 after a timeline restart)
     uint32_t idx = 0;    // swapchain image index
     int slot = -1;       // history slot (-1 = not captured)
     bool presented = false;  // its application image has been presented (released)
@@ -159,6 +160,7 @@ struct FgSwapchain {
     FgConfig cfg;
 
     std::vector<VkImage> scimg;
+    int64_t acq_t[16] = {};     // per image: start of the app acquire that returned it
     std::vector<VkImageView> scview;
     std::vector<VkFramebuffer> fb;
     std::vector<VkSemaphore> presentSem;  // per image: capture -> real present
@@ -233,6 +235,8 @@ struct FgSwapchain {
     int64_t refresh_t = 0;  // last refresh re-read
     int thermal = 0;        // AThermal status
     double last_zero = 0, last_motion = 0;
+    uint64_t accel_seq = 0;  // pair (by b.seq) the speed-continuity curve was computed for
+    float accel_c = 0.0f;
     int64_t want_since = 0;   // when the wanted mode started to differ (hysteresis)
     uint64_t static_seq = 0;  // last pair judged by pair_static
     int static_run = 0;       // consecutive static pairs
@@ -1149,6 +1153,31 @@ bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero, doubl
 }
 
 
+// Speed continuity across real frames. Interpolating each pair linearly keeps the motion
+// speed constant inside a pair and changes it abruptly at every real frame whenever the
+// game's camera speeds up or slows down -- a small kick every source frame. The previous
+// pair's measured motion speed gives the acceleration; the in-between times follow
+//   alpha' = alpha + c * alpha * (alpha - 1),  c = (v_cur - v_prev) / (2 v_cur)
+// whose speed is (v_prev + v_cur) / 2 at a and keeps rising (or falling) to b, so under a
+// constant acceleration consecutive pairs join without a speed jump. Both ends stay exact
+// (alpha' = 0 at a, 1 at b) and the curve is monotonic; no extra GPU work.
+float accel_curve(FgSwapchain *s, const Frame &a, const Frame &b) {
+    if (b.seq == s->accel_seq) return s->accel_c;
+    double ra, za, ma = 0, rb, zb, mb = 0;
+    float c = 0.0f;
+    const bool prev_ok = a.flow && a.dts > 0 && b.dts > 0 && pair_stats(s, a, &ra, &za, &ma);
+    if (!pair_stats(s, b, &rb, &zb, &mb)) return 0.0f;  // not finished yet: linear meanwhile, retry next tick
+    if (prev_ok && ma > 1.5 && mb > 1.5) {
+        double vp = ma / (double)a.dts, vc = mb / (double)b.dts;
+        double r = std::clamp(vp / vc, 0.5, 2.0);
+        c = (float)std::clamp((1.0 - r) * 0.5, -0.35, 0.35);
+        if (std::fabs(c) < 0.02f) c = 0.0f;  // measurement noise: stay linear
+    }
+    s->accel_seq = b.seq;
+    s->accel_c = c;
+    return c;
+}
+
 // A pair counts as static only when nothing differs in place AND the search found no
 // motion (finest level); generation pauses only after several static pairs in a row.
 bool pair_static(FgSwapchain *s, const Frame &b) {
@@ -1418,6 +1447,16 @@ void adpf_init(FgSwapchain *s, int64_t target) {
 // when that is not seamless (otherwise LTPO / idle policies may keep it at 60 Hz).
 // HDR mode: the output pass encodes HLG (BT.2020) and the window is tagged with that
 // dataspace, so the panel switches to HDR and its headroom lights up the highlights.
+// libandroid handle for optional platform APIs (dlsym(RTLD_DEFAULT) does not see it from
+// our linker namespace inside some game processes)
+void *libandroid() {
+    static void *h = [] {
+        void *x = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
+        return x ? x : dlopen("libandroid.so", RTLD_NOW);
+    }();
+    return h ? h : RTLD_DEFAULT;
+}
+
 void hdr_set(FgSwapchain *s, bool on) {
     if ((int)on == s->hdr_on) return;
     if (!s->win) {
@@ -1425,12 +1464,11 @@ void hdr_set(FgSwapchain *s, bool on) {
         s->hdr_on = on ? 1 : 0;
         return;
     }
-    typedef int32_t (*PFN_setDs)(ANativeWindow *, int32_t);
-    typedef int32_t (*PFN_getDs)(ANativeWindow *);
-    static auto setDs = (PFN_setDs)dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace");
-    static auto getDs = (PFN_getDs)dlsym(RTLD_DEFAULT, "ANativeWindow_getBuffersDataSpace");
-    if (!setDs) return;
-    if (s->ds_orig < 0) s->ds_orig = getDs ? std::max(getDs(s->win), 0) : 0;
+    // called directly (libnativewindow, API 28+): a dlsym(RTLD_DEFAULT) lookup fails in game
+    // processes where our library sits in a separate linker namespace, and HDR then silently
+    // did nothing
+    if (s->ds_orig < 0) s->ds_orig = std::max(ANativeWindow_getBuffersDataSpace(s->win), 0);
+    auto setDs = ANativeWindow_setBuffersDataSpace;
     // STANDARD_BT2020 | TRANSFER_HLG (8) or TRANSFER_ST2084 (7) | RANGE_FULL
     const int32_t ds = (6 << 16) | ((s->cfg.hdr_tf ? 7 : 8) << 22) | (1 << 27);
     int32_t r = setDs(s->win, on ? ds : s->ds_orig);
@@ -1444,12 +1482,12 @@ void vote_frame_rate(FgSwapchain *s) {
     float rate = s->cfg.mode == FG_MODE_TARGET ? (float)s->cfg.target_fps : 0.0f;
     if (s->cfg.mode == FG_MODE_AUTO || s->cfg.mode == FG_MODE_MULTIPLIER) rate = 0.0f;  // panel max
     if (rate <= 0) return;
-    typedef int32_t (*PFN_withStrategy)(ANativeWindow *, float, int8_t, int8_t);
-    typedef int32_t (*PFN_setFrameRate)(ANativeWindow *, float, int8_t);
-    static auto withStrategy = (PFN_withStrategy)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRateWithChangeStrategy");
-    static auto setFR = (PFN_setFrameRate)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
-    if (withStrategy) withStrategy(s->win, rate, 1 /* FIXED_SOURCE */, 1 /* ALWAYS */);
-    else if (setFR) setFR(s->win, rate, 1);
+    // direct call (API 31), same reason as hdr_set
+    int32_t r = ANativeWindow_setFrameRateWithChangeStrategy(s->win, rate, 1 /* FIXED_SOURCE */, 1 /* ALWAYS */);
+    if (r) r = ANativeWindow_setFrameRate(s->win, rate, 1);
+    static bool logged = false;
+    if (!logged || r) LOGI("fg: frame rate vote %.0f Hz (rc %d)", rate, r);
+    logged = true;
 }
 
 // The panel rate can change at any time (LTPO, a loading screen at 60 Hz, our own vote
@@ -1475,8 +1513,8 @@ void refresh_update(FgSwapchain *s) {
 int thermal_status() {
     typedef void *(*PFN_acq)();
     typedef int (*PFN_get)(void *);
-    static PFN_acq acq = (PFN_acq)dlsym(RTLD_DEFAULT, "AThermal_acquireManager");
-    static PFN_get get = (PFN_get)dlsym(RTLD_DEFAULT, "AThermal_getCurrentThermalStatus");
+    static PFN_acq acq = (PFN_acq)dlsym(libandroid(), "AThermal_acquireManager");
+    static PFN_get get = (PFN_get)dlsym(libandroid(), "AThermal_getCurrentThermalStatus");
     static void *mgr = acq ? acq() : nullptr;
     return (mgr && get) ? get(mgr) : 0;
 }
@@ -1546,6 +1584,7 @@ void ingest(FgSwapchain *s, Frame &fr) {
         ts = std::max(ts, s->last_t_s + s->D / 4);
         fr.t_s = ts;
     }
+    fr.dts = s->last_t_s && fr.t_s > s->last_t_s ? fr.t_s - s->last_t_s : 0;
     s->last_t_s = fr.t_s;
     if (s->D) s->st.src_fps = (float)(1e9 / (double)s->D);
 }
@@ -1698,6 +1737,10 @@ void pacer_main(FgSwapchain *s) {
         if (a && b && a->slot >= 0 && b->slot >= 0 && b->flow && a->seq + 1 == b->seq && b->t_s > a->t_s &&
             newest - a->seq <= (uint64_t)(S - 2)) {
             float alpha = (float)std::clamp((double)(tau - a->t_s) / (double)(b->t_s - a->t_s), 0.0, 1.0);
+            if (cfg.accel && alpha > 0.0f && alpha < 1.0f) {
+                const float c = accel_curve(s, *a, *b);
+                alpha = std::clamp(alpha + c * alpha * (alpha - 1.0f), 0.0f, 1.0f);
+            }
             bool older_pending = false;  // keep presentation order: canvases go first
             for (Frame &fr : s->frames) {
                 if (&fr == b) break;
@@ -1915,13 +1958,16 @@ void fg_swapchain_destroy(FgSwapchain *s) {
     if (s->qpool) f.DestroyQueryPool(dev, s->qpool, nullptr);
     if (s->hint) {
         typedef void (*PFN_close)(void *);
-        static auto closeS = (PFN_close)dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession");
+        static auto closeS = (PFN_close)dlsym(libandroid(), "APerformanceHint_closeSession");
         if (closeS) closeS(s->hint);
     }
     delete s;
 }
 
 std::mutex &fg_swapchain_lock(FgSwapchain *s) { return s->sc_mu; }
+void fg_note_acquire(FgSwapchain *s, uint32_t idx, int64_t t) {
+    if (idx < 16) __atomic_store_n(&s->acq_t[idx], t, __ATOMIC_RELAXED);
+}
 
 void fg_swapchain_debug_dump(FgSwapchain *s) {
     if (!s) return;
@@ -1963,6 +2009,13 @@ VkResult fg_swapchain_present(FgSwapchain *s, VkQueue app_queue, uint32_t family
     const int64_t pts = kfg_tls_get(KFG_TLS_PRESENT_TS);
     if (pts > 0 && pts <= fr.t_app && fr.t_app - pts < 200000000LL) fr.t_app = pts;
     if (pts) kfg_tls_set(KFG_TLS_PRESENT_TS, 0);
+    // content clock: games sample their simulation time when a frame starts, not when it is
+    // handed over; the present call also carries the variable GPU-fence and acquire waits.
+    // The start of the acquire that returned this image is much closer to the content time.
+    if (s->cfg.acq_clock && !pts && image_index < 16) {
+        int64_t ta = __atomic_exchange_n(&s->acq_t[image_index], (int64_t)0, __ATOMIC_RELAXED);
+        if (ta > 0 && ta <= fr.t_app && fr.t_app - ta < 100000000LL) fr.t_app = ta;
+    }
     fr.idx = image_index;
     bool capture = s->capture_on.load() && family == s->dd->family && image_index < s->scimg.size();
 #ifdef KAMIFG_HOST_TEST

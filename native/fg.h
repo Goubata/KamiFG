@@ -180,6 +180,8 @@ void fg_swapchain_destroy(FgSwapchain *fs);
 VkResult fg_swapchain_present(FgSwapchain *fs, VkQueue app_queue, uint32_t family, uint32_t image_index,
                               uint32_t wait_count, const VkSemaphore *waits);
 std::mutex &fg_swapchain_lock(FgSwapchain *fs);
+// the app acquired image idx; t = when its acquire call started (the frame's start)
+void fg_note_acquire(FgSwapchain *fs, uint32_t idx, int64_t t);
 // Logs the engine's internal state (frames, fences, submissions). Diagnostics only.
 void fg_swapchain_debug_dump(FgSwapchain *fs);
 FgSwapchain *kfg_fg_of_swapchain(VkSwapchainKHR sc);

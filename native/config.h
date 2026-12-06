@@ -75,6 +75,8 @@ struct FgConfig {
     int32_t hdr_sat;           // saturation, 50..150 %
     int32_t npu_auto;          // 1 = trust check + confidence gate decide when the NPU is used; 0 = always use it
     int32_t ts_gain;
+    int32_t accel;             // speed-continuous in-between times (camera acceleration)
+    int32_t acq_clock;         // frame timestamps from the acquire call (frame start) instead of present
     int32_t elastic;           // ease out of source hitches instead of skipping ahead           // percent: how closely source timestamps follow the present call (tuning)
     int32_t stable_select;     // choose motion once per real pair (less shimmer, slightly less exact per frame)
     char package[128];
@@ -119,6 +121,8 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->stable_select = 0;
     c->ts_gain = 100;
     c->elastic = 1;
+    c->acq_clock = 1;
+    c->accel = 0;  // not yet verified on device
 }
 
 // Parses "key=value" text into c (unknown keys ignored). Implemented in config.cpp.
