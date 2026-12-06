@@ -262,7 +262,8 @@ void apply_ao() {
     vec4 lb = texture(AoB, (p + g_fb) * pc.inv_size);
     vec4 la = (pc.flags & 16384) != 0 ? lb : texture(AoA, (p + g_fa) * pc.inv_size);
     if ((pc.flags & 32768) != 0) lb = la;  // this frame's lighting is late: the previous frame's
-    vec4 l = mix(la, lb, g_wb);  // a: multiplier (AO, reflection blend), rgb: added linear light
+    // the nearer frame's lighting only: blending two frames' shadows would draw them twice
+    vec4 l = g_wb < 0.5 ? la : lb;  // a: multiplier (AO, reflection blend), rgb: added linear light
     if ((pc.flags & 8192) != 0) {  // debug: the lighting alone on grey
         outColor.rgb = linear_to_srgb(vec3(0.18) * l.a + l.rgb);
         if ((pc.flags & 256) != 0) outColor.rgb = srgb_to_linear(outColor.rgb);

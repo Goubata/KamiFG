@@ -139,6 +139,8 @@ struct PcDpack {
 struct PcAo {
     int32_t aw, ah, transpose, dw, dh, tw, th, pad0;
     float radius, strength, bloom, rays, refl, sunx, suny, suns;
+    float moving;
+    int32_t prevok;
 };
 
 struct Frame {
@@ -215,6 +217,7 @@ struct FgSwapchain {
     uint32_t aow = 0, aoh = 0;     // AO image (game orientation)
     Buf dpk[S], dout[S];
     Img aoImg[S];
+    Img hudImg;  // persistent HUD/UI likelihood (lighting only on the 3D scene)
     Pipe pDpack, pAo;
     VkShaderModule lmod[2]{};
     VkDescriptorSet sDpack[S]{}, sAo[S]{};
@@ -1085,9 +1088,9 @@ bool setup_light(FgSwapchain *s) {
     s->lmod[0] = make_module(s, k_dpack_comp, sizeof(k_dpack_comp));
     s->lmod[1] = make_module(s, k_ao_comp, sizeof(k_ao_comp));
     if (!make_compute(s, s->pDpack, s->lmod[0], "cb", sizeof(PcDpack)) ||
-        !make_compute(s, s->pAo, s->lmod[1], "bsb", sizeof(PcAo)))
+        !make_compute(s, s->pAo, s->lmod[1], "bsbbss", sizeof(PcAo)))
         return false;
-    const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (int i = 0; i < S; i++) {
         if (!make_buf(s, s->dpk[i], (di.in_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true) ||
             !make_buf(s, s->dout[i], (di.out_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false) ||
@@ -1095,14 +1098,28 @@ bool setup_light(FgSwapchain *s) {
             return false;
         s->sDpack[i] = alloc_set(s, s->pDpack);
         write_set(s, s->sDpack[i], {C(s->hist[i]), SB(s->dpk[i])});
+    }
+    if (!make_img(s, s->hudImg, s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su)) return false;
+    for (int i = 0; i < S; i++) {
+        const int pv = (i + S - 1) % S;
         s->sAo[i] = alloc_set(s, s->pAo);
-        write_set(s, s->sAo[i], {SB(s->dout[i]), SI(s->aoImg[i]), SB(s->dpk[i])});
+        write_set(s, s->sAo[i], {SB(s->dout[i]), SI(s->aoImg[i]), SB(s->dpk[i]), SB(s->dpk[pv]), SI(s->hudImg),
+                                 SI(s->aoImg[pv])});
     }
     VkCommandBuffer cb;
     int k = sub_begin(s, &cb);
-    for (int i = 0; i < S; i++)
-        img_barrier(s, cb, s->aoImg[i].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
-                    VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    for (int i = 0; i <= S; i++) {
+        VkImage im = i < S ? s->aoImg[i].img : s->hudImg.img;
+        img_barrier(s, cb, im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkClearColorValue cv{};  // no lighting, no HUD known yet
+        if (i < S) cv.float32[3] = 1.0f;
+        VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        s->f->CmdClearColorImage(cb, im, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rr);
+        img_barrier(s, cb, im, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
     uint64_t no = sub_end(s, k, 0, nullptr, nullptr, 0, nullptr);
     sub_wait(s, no);  // every earlier user of the warp sets has finished: rewrite them
     s->light = true;
@@ -1148,16 +1165,20 @@ void light_service(FgSwapchain *s) {
         VkCommandBuffer cb;
         int k = sub_begin(s, &cb);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        // host-written depth in; the previous readers of this slot's AO (fragment) are done
-        s->f->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        // host-written depth in; the previous readers of this slot's AO (fragment) are done;
+        // the previous lighting pass (HUD memory, previous lighting) has finished
+        s->f->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         const FgConfig &c = s->cfg;
         PcAo pc{(int32_t)s->aow, (int32_t)s->aoh, s->transpose ? 1 : 0, s->ldw, s->ldh, s->ltw, s->lth, 0,
                 0.035f, c.light_ao_on ? c.light_ao / 100.0f : 0.0f, c.light_bloom_on ? c.light_bloom / 100.0f : 0.0f,
                 c.light_rays_on ? c.light_rays / 100.0f : 0.0f, c.light_refl_on ? c.light_refl / 100.0f : 0.0f,
-                s->sun[i][0], s->sun[i][1], s->sun[i][2]};
+                s->sun[i][0], s->sun[i][1], s->sun[i][2],
+                s->last_zero > 0.008 ? 1.0f : 0.0f,  // the picture changes: camera / scene moving
+                s->ao_seq[(i + S - 1) % S] + 1 == d ? 1 : 0};
         s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.pipe);
         s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.layout, 0, 1, &s->sAo[i], 0, nullptr);
         s->f->CmdPushConstants(cb, s->pAo.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -2318,6 +2339,7 @@ void fg_swapchain_destroy(FgSwapchain *s) {
         free_buf(s, s->dpk[i]);
         free_buf(s, s->dout[i]);
         free_img(s, s->aoImg[i]);
+        if (i == 0) free_img(s, s->hudImg);
     }
     for (VkShaderModule m : s->lmod)
         if (m) f.DestroyShaderModule(dev, m, nullptr);

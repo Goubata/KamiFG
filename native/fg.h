@@ -104,6 +104,7 @@ extern FgConfig g_cfg;
     X(CmdSetViewport)                       \
     X(CmdSetScissor)                        \
     X(CmdFillBuffer)                        \
+    X(CmdClearColorImage)                   \
     X(CreateSemaphore)                      \
     X(DestroySemaphore)                     \
     X(CreateFence)                          \
