@@ -188,6 +188,10 @@ struct NpuFlow::Impl {
     bool have_power = false;
     QnnHtpDevice_PerfInfrastructure_t perf{};
     std::string graph_name;
+    // KDepthNet (experimental neural lighting): own context + graph on the same device
+    Qnn_ContextHandle_t dctx = nullptr;
+    Qnn_GraphHandle_t dgraph = nullptr;
+    TensorDesc din, dout;
 };
 
 
@@ -414,8 +418,170 @@ static bool build_kflow(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
     return true;
 }
 
+// KDepthNet: KFM version 3, input [1,H,W,3] sRGB fp16 -> output [1,H/2,W/2,1] inverse depth
+static bool build_kdepth(NpuFlow::Impl *m, const std::vector<uint8_t> &kfm) {
+    const auto &q = m->qnn->QNN_INTERFACE_VER_NAME;
+    uint32_t hdr[4];
+    memcpy(hdr, kfm.data() + 4, 16);
+    const uint32_t W = hdr[1], H = hdr[2], nl = hdr[3];
+    if (hdr[0] != 3) return false;
+    std::vector<KfmLayer> L;
+    size_t off = 20;
+    for (uint32_t i = 0; i < nl; i++) {
+        if (off + 24 > kfm.size()) return false;
+        KfmLayer l;
+        l.name.assign((const char *)kfm.data() + off, strnlen((const char *)kfm.data() + off, 8));
+        uint32_t v[4];
+        memcpy(v, kfm.data() + off + 8, 16);
+        l.cout = v[0]; l.cin = v[1]; l.k = v[2]; l.stride = v[3];
+        off += 24;
+        size_t wb = (size_t)l.k * l.k * l.cin * l.cout * 2, bb = (size_t)l.cout * 2;
+        if (off + wb + bb > kfm.size()) return false;
+        l.w = (const uint16_t *)(kfm.data() + off);
+        l.b = (const uint16_t *)(kfm.data() + off + wb);
+        off += wb + bb;
+        L.push_back(l);
+    }
+    if (L.size() != 11) return false;
+    auto by = [&](const char *n) -> KfmLayer & {
+        for (auto &l : L)
+            if (l.name == n) return l;
+        return L[0];
+    };
+    QnnHtpGraph_CustomConfig_t prec{};
+    prec.option = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION;
+    prec.precision = QNN_PRECISION_FLOAT16;
+    QnnGraph_Config_t c0 = QNN_GRAPH_CONFIG_INIT;
+    c0.option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+    c0.customConfig = &prec;
+    const QnnGraph_Config_t *cfg[] = {&c0, nullptr};
+    if (q.graphCreate(m->dctx, "kdepth", cfg, &m->dgraph) != QNN_SUCCESS &&
+        q.graphCreate(m->dctx, "kdepth", nullptr, &m->dgraph) != QNN_SUCCESS)
+        return false;
+    GraphBuilder gb{q, m->dgraph};
+    Qnn_Tensor_t in = gb.tensor(QNN_TENSOR_TYPE_APP_WRITE, {1, H, W, 3});
+    GraphBuilder::Act x{in, H, W, 3};
+    auto cv = [&](const GraphBuilder::Act &a, const char *n, bool relu = true) {
+        KfmLayer &l = by(n);
+        return gb.conv(a, l.cout, l.k, l.stride, l.w, l.b, relu);
+    };
+    auto e1 = cv(x, "e1"), e2 = cv(e1, "e2"), e3 = cv(e2, "e3"), e4 = cv(e3, "e4"), e5 = cv(e4, "e5");
+    auto b = cv(e5, "b");
+    auto d4 = cv(gb.up_cat(b, e4), "d4");
+    auto d3 = cv(gb.up_cat(d4, e3), "d3");
+    auto d2 = cv(gb.up_cat(d3, e2), "d2");
+    auto d1 = cv(gb.up_cat(d2, e1), "d1");
+    auto hd = cv(d1, "head", false);
+    // the head output itself is the graph output: re-route through an identity-free reshape
+    Qnn_Tensor_t out = gb.tensor(QNN_TENSOR_TYPE_APP_READ, {1, hd.h, hd.w, 1});
+    gb.node(QNN_OP_RESHAPE, {}, {hd.t}, {out});
+    if (!gb.ok) return false;
+    m->din.set(in);
+    m->dout.set(out);
+    return true;
+}
+
+bool NpuFlow::init_depth(const std::string &cache_dir) {
+    Impl *m = impl_;
+    const auto &q = m->qnn->QNN_INTERFACE_VER_NAME;
+    const auto &s = m->sys->QNN_SYSTEM_INTERFACE_VER_NAME;
+    std::vector<uint8_t> kfm;
+    if (!read_all(KAMIFG_MODEL_DIR "/kdepth_v1.kfm", kfm) || kfm.size() < 24 || memcmp(kfm.data(), "KFM1", 4)) {
+        LOGI("npu: no depth model (neural lighting off)");
+        return false;
+    }
+    char cache_path[512] = {0};
+    if (!cache_dir.empty())
+        snprintf(cache_path, sizeof(cache_path), "%s/kamifg_kdepth_%016llx_b%u.%u.ctx", cache_dir.c_str(),
+                 (unsigned long long)fnv1a(kfm.data(), kfm.size()), m->qnn->apiVersion.backendApiVersion.major,
+                 m->qnn->apiVersion.backendApiVersion.minor);
+    bool loaded = false;
+    std::vector<uint8_t> bin;
+    QnnSystemContext_Handle_t sysctx = nullptr;
+    if (cache_path[0] && read_all(cache_path, bin) && s.systemContextCreate && s.systemContextGetBinaryInfo &&
+        s.systemContextCreate(&sysctx) == QNN_SUCCESS) {
+        const QnnSystemContext_BinaryInfo_t *bi = nullptr;
+        Qnn_ContextBinarySize_t bisz = 0;
+        if (s.systemContextGetBinaryInfo(sysctx, bin.data(), bin.size(), &bi, &bisz) == QNN_SUCCESS && bi) {
+            const QnnSystemContext_GraphInfo_t *graphs =
+                bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1   ? bi->contextBinaryInfoV1.graphs
+                : bi->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 ? bi->contextBinaryInfoV2.graphs
+                                                                          : bi->contextBinaryInfoV3.graphs;
+            if (graphs) {
+                const auto &g = graphs[0].graphInfoV1;
+                if (g.numGraphInputs == 1 && g.numGraphOutputs == 1 &&
+                    q.contextCreateFromBinary(m->backend, m->device, nullptr, bin.data(), bin.size(), &m->dctx,
+                                              nullptr) == QNN_SUCCESS &&
+                    q.graphRetrieve(m->dctx, g.graphName, &m->dgraph) == QNN_SUCCESS) {
+                    m->din.set(g.graphInputs[0]);
+                    m->dout.set(g.graphOutputs[0]);
+                    loaded = true;
+                }
+            }
+        }
+        s.systemContextFree(sysctx);
+        if (!loaded) {
+            unlink(cache_path);
+            if (m->dctx) q.contextFree(m->dctx, nullptr);
+            m->dctx = nullptr;
+        }
+    }
+    if (!loaded) {
+        if (q.contextCreate(m->backend, m->device, nullptr, &m->dctx) != QNN_SUCCESS) return false;
+        double t0 = now_ms();
+        if (!build_kdepth(m, kfm) || q.graphFinalize(m->dgraph, nullptr, nullptr) != QNN_SUCCESS) {
+            LOGW("npu: KDepthNet graph failed");
+            return false;
+        }
+        LOGI("npu: KDepthNet built + finalized in %.0f ms", now_ms() - t0);
+        Qnn_ContextBinarySize_t need = 0, wrote = 0;
+        if (cache_path[0] && q.contextGetBinarySize && q.contextGetBinarySize(m->dctx, &need) == QNN_SUCCESS && need) {
+            std::vector<uint8_t> out(need);
+            if (q.contextGetBinary(m->dctx, out.data(), need, &wrote) == QNN_SUCCESS && wrote)
+                write_all(cache_path, out.data(), wrote);
+        }
+    }
+    const auto &iv = tv1(m->din.t), &ov = tv1(m->dout.t);
+    if (iv.rank != 4 || iv.dimensions[3] != 3 || ov.rank != 4) return false;
+    dinfo_.h = (int)iv.dimensions[1];
+    dinfo_.w = (int)iv.dimensions[2];
+    dinfo_.oh = (int)ov.dimensions[1];
+    dinfo_.ow = (int)ov.dimensions[2];
+    dinfo_.cin = 3;
+    dinfo_.cout = 1;
+    dinfo_.in_bytes = tensor_elems(m->din.t) * 2;
+    dinfo_.out_bytes = tensor_elems(m->dout.t) * 2;
+    LOGI("npu: KDepthNet in %dx%d -> out %dx%d", dinfo_.w, dinfo_.h, dinfo_.ow, dinfo_.oh);
+    return true;
+}
+
+bool NpuFlow::run_depth(const void *in, void *out, float *ms) {
+    if (!depth_ready()) return false;
+    std::lock_guard<std::mutex> lk(run_mu_);
+    Impl *m = impl_;
+    Qnn_Tensor_t ti = m->din.t, to = m->dout.t;
+    tv1(ti).clientBuf = {const_cast<void *>(in), (uint32_t)dinfo_.in_bytes};
+    tv1(to).clientBuf = {out, (uint32_t)dinfo_.out_bytes};
+    double t0 = now_ms();
+    Qnn_ErrorHandle_t rc = m->qnn->QNN_INTERFACE_VER_NAME.graphExecute(m->dgraph, &ti, 1, &to, 1, nullptr, nullptr);
+    if (ms) *ms = (float)(now_ms() - t0);
+    return rc == QNN_SUCCESS;
+}
+
 static NpuFlow *g_npu = nullptr;
 static std::mutex g_npu_mu;
+
+// built only when a swapchain asks for neural lighting (once per process, background thread)
+void NpuFlow::request_depth() {
+    if (!ready()) return;
+    int expect = 0;
+    if (!depth_state_.compare_exchange_strong(expect, 1)) return;
+    std::thread([this] {
+        bool ok = init_depth(cache_dir_);
+        depth_ok_ = ok;
+        depth_state_ = ok ? 2 : -1;
+    }).detach();
+}
 
 NpuFlow *NpuFlow::get(int model_choice, int perf, const char *cache_dir) {
     std::lock_guard<std::mutex> lk(g_npu_mu);
@@ -440,6 +606,7 @@ void NpuFlow::init_thread(int model_choice, int perf, std::string cache_dir) {
         LOGI("npu: device QNN refused this app, retrying with the bundled runtime");
         ok = init(model_choice, perf, cache_dir, true, nullptr);
     }
+    cache_dir_ = cache_dir;
     state_ = ok ? 2 : -1;
     if (ok) LOGI("npu: ready %dx%d c%d->c%d in %.0f ms", info_.w, info_.h, info_.cin, info_.cout, now_ms() - t0);
     else LOGW("npu: unavailable, GPU flow only");

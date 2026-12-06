@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "config.h"
 
 #include <atomic>
@@ -66,6 +67,16 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "npu_auto")) c->npu_auto = parse_bool(v);
     else if (!strcmp(k, "stable_select")) c->stable_select = parse_bool(v);
     else if (!strcmp(k, "elastic")) c->elastic = parse_bool(v);
+    else if (!strcmp(k, "light")) c->light = parse_bool(v);
+    else if (!strcmp(k, "light_ao")) c->light_ao = atoi(v) < 0 ? 0 : atoi(v) > 100 ? 100 : atoi(v);
+    else if (!strcmp(k, "light_debug")) c->light_debug = parse_bool(v);
+    else if (!strcmp(k, "light_bloom")) c->light_bloom = std::clamp(atoi(v), 0, 100);
+    else if (!strcmp(k, "light_rays")) c->light_rays = std::clamp(atoi(v), 0, 100);
+    else if (!strcmp(k, "light_refl")) c->light_refl = std::clamp(atoi(v), 0, 100);
+    else if (!strcmp(k, "light_ao_on")) c->light_ao_on = parse_bool(v);
+    else if (!strcmp(k, "light_refl_on")) c->light_refl_on = parse_bool(v);
+    else if (!strcmp(k, "light_bloom_on")) c->light_bloom_on = parse_bool(v);
+    else if (!strcmp(k, "light_rays_on")) c->light_rays_on = parse_bool(v);
     else if (!strcmp(k, "accel")) c->accel = parse_bool(v);
     else if (!strcmp(k, "acq_clock")) c->acq_clock = parse_bool(v);
     else if (!strcmp(k, "ts_gain")) c->ts_gain = atoi(v) < 10 ? 10 : atoi(v) > 100 ? 100 : atoi(v);

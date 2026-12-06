@@ -447,6 +447,16 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
             Text(tr("HDR 設定を初期値に戻す", "Reset HDR settings"))
         }
     }
+    Section(tr("光の効果 (実験的)", "Lighting effects (experimental)"),
+        tr("NPU が画面から奥行きを推定し、影・反射・光のにじみ・光の筋を描き足します。補間していない時も表示されたフレームにそのまま掛かります。",
+           "The NPU estimates depth from the picture and adds shadows, reflections, glow and light shafts. Applied to every displayed frame, also while no frames are generated."))
+    SwitchRow(tr("光の効果", "Lighting effects"), c.light) { onChange(c.copy(light = it)) }
+    if (c.light) {
+        SwitchRow(tr("影 (接地・隙間)", "Contact shadows"), c.lightAo) { onChange(c.copy(lightAo = it)) }
+        SwitchRow(tr("反射 (床・水面)", "Reflections (floors, water)"), c.lightRefl) { onChange(c.copy(lightRefl = it)) }
+        SwitchRow(tr("光のにじみ (ブルーム)", "Glow (bloom)"), c.lightBloom) { onChange(c.copy(lightBloom = it)) }
+        SwitchRow(tr("光の筋 (ゴッドレイ)", "Light shafts (god rays)"), c.lightRays) { onChange(c.copy(lightRays = it)) }
+    }
     SwitchRow(tr("ちらつき抑制 (動きの選択を固定)", "Anti-shimmer (fixed motion choice)"), c.stableSelect,
         tr("実フレーム 2 枚の間で生成する全フレームに同じ動きを使い、生成フレーム同士のちらつきを抑えます (1 枚ごとの正確さはわずかに下がります)",
            "All frames generated between two real frames use the same motion choice, so they do not shimmer against each other (each frame is slightly less exact)")) {

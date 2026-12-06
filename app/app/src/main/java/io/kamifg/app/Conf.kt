@@ -38,7 +38,12 @@ data class Conf(
     val hdrGamma: Int = 220,   // SDR decode gamma x100, 0 = sRGB curve
     val hdrContrast: Int = 100,
     val hdrSat: Int = 100,
-    val refreshHz: Int = -1,  // -1 lock to the FG target, 0 system, N lock the panel to N Hz
+    val refreshHz: Int = -1,
+    val light: Boolean = false,      // experimental lighting from NPU depth (master switch)
+    val lightAo: Boolean = true,     // contact shadows (ambient occlusion)
+    val lightRefl: Boolean = true,   // reflections on smooth ground
+    val lightBloom: Boolean = true,  // glow around strong highlights
+    val lightRays: Boolean = true,   // god rays  // -1 lock to the FG target, 0 system, N lock the panel to N Hz
 ) {
     enum class Engine(val key: String) { GPU("gpu"), NPU("npu"), HYBRID("hybrid") }
     enum class Mode(val key: String) { TARGET("target"), MULTIPLIER("multiplier"), AUTO("auto") }
@@ -80,6 +85,11 @@ data class Conf(
         append("hdr_gamma=").append(if (hdrGamma <= 0) "srgb" else hdrGamma.toString()).append('\n')
         append("hdr_contrast=").append(hdrContrast).append('\n')
         append("hdr_sat=").append(hdrSat).append('\n')
+        append("light=").append(b(light)).append('\n')
+        append("light_ao_on=").append(b(lightAo)).append('\n')
+        append("light_refl_on=").append(b(lightRefl)).append('\n')
+        append("light_bloom_on=").append(b(lightBloom)).append('\n')
+        append("light_rays_on=").append(b(lightRays)).append('\n')
     }
 
     companion object {
@@ -128,6 +138,11 @@ data class Conf(
                     "extra_images" -> c.copy(extraImages = (n ?: c.extraImages).coerceIn(2, 4))
                     "stats" -> c.copy(stats = bool)
                     "debug_log" -> c.copy(debugLog = bool)
+                    "light" -> c.copy(light = bool)
+                    "light_ao_on" -> c.copy(lightAo = bool)
+                    "light_refl_on" -> c.copy(lightRefl = bool)
+                    "light_bloom_on" -> c.copy(lightBloom = bool)
+                    "light_rays_on" -> c.copy(lightRays = bool)
                     "refresh_hz" -> c.copy(refreshHz = (n ?: c.refreshHz).coerceIn(-1, 240))
                     else -> c
                 }

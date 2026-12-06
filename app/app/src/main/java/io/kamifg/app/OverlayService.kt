@@ -154,7 +154,8 @@ class OverlayService : Service() {
     private fun pushLive(pkg: String, c: Conf) {
         val v = "${if (c.hdr) 1 else 0} ${c.hdrPeak} ${c.hdrWhite} ${c.hdrBoost} ${c.hdrGamma} ${c.hdrContrast} ${c.hdrSat}"
         synchronized(liveLock) {
-            livePending = "setprop debug.kamifg.hdr_pkg $pkg; setprop debug.kamifg.hdr '$v'"
+            val l = listOf(c.light, c.lightAo, c.lightRefl, c.lightBloom, c.lightRays).joinToString(" ") { if (it) "1" else "0" }
+            livePending = "setprop debug.kamifg.hdr_pkg $pkg; setprop debug.kamifg.hdr '$v'; setprop debug.kamifg.light '$pkg $l'"
             liveLock.notifyAll()
         }
         if (liveThread == null) liveThread = thread(name = "kfg-hdr-live", isDaemon = true) {
@@ -195,7 +196,7 @@ class OverlayService : Service() {
         fun label(t: String, size: Float = 13f, color: Int = Color.WHITE) = TextView(this).apply {
             text = t; textSize = size; setTextColor(color)
         }
-        root.addView(label(tr("HDR 調整 (リアルタイム)", "HDR tuning (live)"), 15f).apply { typeface = Typeface.DEFAULT_BOLD })
+        root.addView(label(tr("HDR・光の効果 (リアルタイム)", "HDR & lighting (live)"), 15f).apply { typeface = Typeface.DEFAULT_BOLD })
         val status = label("", 11f, 0xFF9AA4AE.toInt())
         root.addView(status)
         fun changed(n: Conf) {
@@ -209,6 +210,19 @@ class OverlayService : Service() {
             setOnCheckedChangeListener { _, on -> changed(cur.copy(hdr = on)) }
         }
         root.addView(onSw)
+        val lightSw = ArrayList<Pair<android.widget.Switch, (Conf) -> Boolean>>()
+        fun lsw(t: String, get: (Conf) -> Boolean, set: (Conf, Boolean) -> Conf) {
+            val w = android.widget.Switch(this).apply {
+                text = t; setTextColor(Color.WHITE); textSize = 13f; isChecked = get(cur)
+                setOnCheckedChangeListener { _, on -> changed(set(cur, on)) }
+            }
+            root.addView(w); lightSw.add(w to get)
+        }
+        lsw(tr("光の効果 (実験的)", "Lighting (experimental)"), { it.light }, { c, v -> c.copy(light = v) })
+        lsw(tr("  影", "  Shadows"), { it.lightAo }, { c, v -> c.copy(lightAo = v) })
+        lsw(tr("  反射", "  Reflections"), { it.lightRefl }, { c, v -> c.copy(lightRefl = v) })
+        lsw(tr("  にじみ (ブルーム)", "  Glow (bloom)"), { it.lightBloom }, { c, v -> c.copy(lightBloom = v) })
+        lsw(tr("  光の筋 (ゴッドレイ)", "  Light shafts"), { it.lightRays }, { c, v -> c.copy(lightRays = v) })
         val sliders = ArrayList<() -> Unit>()  // refresh from `cur` (revert)
         fun slider(name: String, min: Int, max: Int, step: Int, get: (Conf) -> Int, set: (Conf, Int) -> Conf,
                    fmt: (Int) -> String) {
@@ -251,7 +265,9 @@ class OverlayService : Service() {
                 val g = Store.global()
                 val latest = Store.apps(g)[pkg] ?: base
                 val ok = Store.saveApp(pkg, latest.copy(hdr = toSave.hdr, hdrPeak = toSave.hdrPeak, hdrWhite = toSave.hdrWhite,
-                    hdrBoost = toSave.hdrBoost, hdrGamma = toSave.hdrGamma, hdrContrast = toSave.hdrContrast, hdrSat = toSave.hdrSat))
+                    hdrBoost = toSave.hdrBoost, hdrGamma = toSave.hdrGamma, hdrContrast = toSave.hdrContrast, hdrSat = toSave.hdrSat,
+                    light = toSave.light, lightAo = toSave.lightAo, lightRefl = toSave.lightRefl, lightBloom = toSave.lightBloom,
+                    lightRays = toSave.lightRays))
                 ui.post {
                     if (ok) { base = toSave; dirty = false }
                     status.text = if (ok) tr("保存しました (次回起動時も適用)", "saved (used on every launch)") else tr("保存に失敗", "save failed")
@@ -261,6 +277,7 @@ class OverlayService : Service() {
         button(tr("元に戻す", "Revert")) {
             cur = base; dirty = false
             onSw.isChecked = cur.hdr
+            lightSw.forEach { (w, g) -> w.isChecked = g(cur) }
             sliders.forEach { it() }
             dirty = false
             status.text = tr("保存した値に戻しました", "reverted to saved")

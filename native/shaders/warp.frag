@@ -17,7 +17,10 @@ layout(binding = 2) uniform sampler2D gpuFlow;  // xy: centred half displacement
 layout(binding = 3) uniform sampler2D npuFlow;  // xy: F(.5->0), zw: F(.5->1) (full px)
 layout(binding = 4) uniform mediump sampler2D npuMask;
 layout(binding = 5, std430) readonly buffer Stats { uint s[]; } stats;
-layout(binding = 6) uniform mediump sampler2D Prev;  // a third frame (before A) for the static-overlay lock
+layout(binding = 6) uniform mediump sampler2D Prev;
+// neural lighting (experimental): AO of frames A and B (1 = unoccluded), game orientation
+layout(binding = 7) uniform mediump sampler2D AoA;
+layout(binding = 8) uniform mediump sampler2D AoB;  // a third frame (before A) for the static-overlay lock
 
 layout(push_constant) uniform P {
     vec2 inv_size;
@@ -41,6 +44,8 @@ mediump float err_best;
 float wa_hint;  // -1 = use time weights, otherwise weight of A from NPU mask
 vec2 ua_best, ub_best;  // winner's t-independent vectors: A at p + 2t*ua, B at p + 2(1-t)*ub
 float ts;               // time at which candidates are compared (0.5 = stable across a pair)
+vec2 g_fa, g_fb;        // final displacements of A and B for this pixel (effects follow them)
+float g_wb;             // weight of B in the output
 
 // Catmull-Rom (5 bilinear taps): generated frames keep the sharpness of real ones, so
 // the output does not alternate sharp/soft (perceived as shimmer and lost smoothness)
@@ -98,6 +103,9 @@ void try_cand(vec2 p, vec2 ua, vec2 ub, float bias, float hint) {
 void synth() {
     vec2 p = gl_FragCoord.xy;
     float t = pc.t;
+    g_fa = vec2(0.0);
+    g_fb = vec2(0.0);
+    g_wb = t >= 0.5 ? 1.0 : 0.0;
     // 2048: HDR conversion of a real frame while nothing is generated (copy, no search)
     if ((pc.flags & 2048) != 0) {
         outColor = texture(B, p * pc.inv_size);
@@ -194,6 +202,9 @@ void synth() {
         cb_best = texture(B, (p + fb) * pc.inv_size);
     }
     outColor = mix(ca_best, cb_best, wb);
+    g_fa = fa;
+    g_fb = fb;
+    g_wb = wb;
 }
 
 // ---- SDR -> HDR (HLG, BT.2020) output: inverse tone mapping that keeps the SDR look
@@ -243,7 +254,26 @@ vec3 to_hdr(vec3 c) {
     return (pc.flags & 256) != 0 ? srgb_to_linear(sig) : sig;
 }
 
+// 4096: multiply ambient occlusion; it moves with the same vectors as the colours, so a
+// generated frame's shading matches its own content. 16384: A's AO not available (use B's).
+// 32768: B's not ready in time (use A's, the previous frame's) so the lighting never blinks.
+void apply_ao() {
+    vec2 p = gl_FragCoord.xy;
+    vec4 lb = texture(AoB, (p + g_fb) * pc.inv_size);
+    vec4 la = (pc.flags & 16384) != 0 ? lb : texture(AoA, (p + g_fa) * pc.inv_size);
+    if ((pc.flags & 32768) != 0) lb = la;  // this frame's lighting is late: the previous frame's
+    vec4 l = mix(la, lb, g_wb);  // a: multiplier (AO, reflection blend), rgb: added linear light
+    if ((pc.flags & 8192) != 0) {  // debug: the lighting alone on grey
+        outColor.rgb = linear_to_srgb(vec3(0.18) * l.a + l.rgb);
+        if ((pc.flags & 256) != 0) outColor.rgb = srgb_to_linear(outColor.rgb);
+        return;
+    }
+    if ((pc.flags & 256) != 0) outColor.rgb = outColor.rgb * l.a + l.rgb;  // linear view
+    else outColor.rgb = linear_to_srgb(srgb_to_linear(clamp(outColor.rgb, 0.0, 1.0)) * l.a + l.rgb);
+}
+
 void main() {
     synth();
+    if ((pc.flags & 4096) != 0) apply_ao();
     if ((pc.flags & 128) != 0) outColor.rgb = to_hdr(outColor.rgb);
 }

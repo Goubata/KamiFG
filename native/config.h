@@ -75,6 +75,13 @@ struct FgConfig {
     int32_t hdr_sat;           // saturation, 50..150 %
     int32_t npu_auto;          // 1 = trust check + confidence gate decide when the NPU is used; 0 = always use it
     int32_t ts_gain;
+    int32_t light;             // experimental neural lighting (NPU depth -> AO)
+    int32_t light_ao;          // AO strength %
+    int32_t light_debug;       // show the lighting only
+    int32_t light_bloom;       // bloom %
+    int32_t light_rays;        // god rays %
+    int32_t light_refl;        // screen-space reflections %
+    int32_t light_ao_on, light_refl_on, light_bloom_on, light_rays_on;  // per-effect switches
     int32_t accel;             // speed-continuous in-between times (camera acceleration)
     int32_t acq_clock;         // frame timestamps from the acquire call (frame start) instead of present
     int32_t elastic;           // ease out of source hitches instead of skipping ahead           // percent: how closely source timestamps follow the present call (tuning)
@@ -122,6 +129,13 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->ts_gain = 100;
     c->elastic = 1;
     c->acq_clock = 1;
+    c->light = 0;
+    c->light_ao = 60;
+    c->light_debug = 0;
+    c->light_bloom = 35;
+    c->light_rays = 100;
+    c->light_refl = 55;
+    c->light_ao_on = c->light_refl_on = c->light_bloom_on = c->light_rays_on = 1;
     c->accel = 0;  // not yet verified on device
 }
 

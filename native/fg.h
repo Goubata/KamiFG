@@ -55,6 +55,7 @@ extern FgConfig g_cfg;
     X(MapMemory)                            \
     X(UnmapMemory)                          \
     X(InvalidateMappedMemoryRanges)         \
+    X(FlushMappedMemoryRanges)              \
     X(CreateImage)                          \
     X(DestroyImage)                         \
     X(GetImageMemoryRequirements)           \
@@ -165,7 +166,7 @@ ANativeWindow *kfg_window_of_surface(VkSurfaceKHR s);
 // ------------------------------------------------------------------ swapchain FG
 struct FgStats {
     std::atomic<uint32_t> real{0}, gen{0}, dropped{0}, starved{0};
-    std::atomic<uint32_t> npu_used{0}, npu_late{0}, static_skips{0}, npu_gated{0}, released{0};
+    std::atomic<uint32_t> npu_used{0}, npu_late{0}, static_skips{0}, npu_gated{0}, released{0}, light_reuse{0};
     std::atomic<float> src_fps{0}, out_fps{0}, npu_ms{0}, gpu_ms{0};
     std::atomic<float> gpu_flow_ms{0}, gpu_gen_ms{0};  // GPU time per real frame / per generated frame
     std::atomic<int> state{0};  // 0 idle, 1 passthrough, 2 generating

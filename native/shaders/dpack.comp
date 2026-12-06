@@ -1,0 +1,42 @@
+#version 450
+// Neural lighting (experimental): one history frame -> KDepthNet input, fp16 NHWC [H][W][3]
+// sRGB-encoded 0..1. One invocation packs two horizontally adjacent pixels (6 halves = 3 uints).
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D Src;
+layout(binding = 1, std430) writeonly buffer T { uint d[]; } t;
+layout(push_constant) uniform P {
+    ivec2 tsize;     // tensor W, H (W even)
+    int transpose;   // portrait swapchain: tensor x <- image y
+    int srgb_view;
+    vec2 inv_src;    // 1 / image size
+} pc;
+
+vec3 fetch(vec2 txy) {
+    vec2 ixy = pc.transpose != 0 ? txy.yx : txy;
+    vec2 isz = 1.0 / pc.inv_src;
+    vec2 tsz = pc.transpose != 0 ? vec2(pc.tsize.yx) : vec2(pc.tsize);
+    vec2 scale = isz / tsz;
+    vec2 base = (ixy + 0.5) * scale;
+    vec2 o = scale * 0.25;
+    vec3 c = texture(Src, (base + vec2(-o.x, -o.y)) * pc.inv_src).rgb +
+             texture(Src, (base + vec2(o.x, -o.y)) * pc.inv_src).rgb +
+             texture(Src, (base + vec2(-o.x, o.y)) * pc.inv_src).rgb +
+             texture(Src, (base + vec2(o.x, o.y)) * pc.inv_src).rgb;
+    c *= 0.25;
+    if (pc.srgb_view != 0) {
+        c = max(c, vec3(0.0));
+        c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    int x0 = g.x * 2;
+    if (x0 >= pc.tsize.x || g.y >= pc.tsize.y) return;
+    vec3 a = fetch(vec2(x0, g.y)), b = fetch(vec2(x0 + 1, g.y));
+    uint base = uint(g.y * pc.tsize.x + x0) * 3u / 2u;
+    t.d[base + 0u] = packHalf2x16(a.rg);
+    t.d[base + 1u] = packHalf2x16(vec2(a.b, b.r));
+    t.d[base + 2u] = packHalf2x16(b.gb);
+}

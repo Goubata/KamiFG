@@ -132,6 +132,15 @@ struct PcWarp {
     int32_t hdr_tf;
 };
 
+struct PcDpack {
+    int32_t tw, th, transpose, srgb;
+    float isx, isy;
+};
+struct PcAo {
+    int32_t aw, ah, transpose, dw, dh, tw, th, pad0;
+    float radius, strength, bloom, rays, refl, sunx, suny, suns;
+};
+
 struct Frame {
     uint64_t seq = 0;
     int64_t t_app = 0;   // CPU time of the present call
@@ -159,6 +168,8 @@ struct FgSwapchain {
     bool srgb = false;
     uint32_t hdr_live_serial = 0;  // last seen serial of debug.kamifg.hdr (0 = not read yet)
     bool hdr_live_seen = false;
+    uint32_t light_live_serial = 0;
+    bool light_live_seen = false;
     int hdr_on = -1;            // dataspace currently set by us (-1 = untouched)
     int32_t ds_orig = -1;       // the window's dataspace before HDR
     bool ok = false;
@@ -197,6 +208,28 @@ struct FgSwapchain {
     Pipe pLuma, pDown, pMe, pSmooth, pPack, pDec, pWarp;
     VkRenderPass rp = VK_NULL_HANDLE;
     VkShaderModule modules[8]{};
+    // ---- neural lighting (experimental): NPU depth per real frame -> AO per history slot
+    bool light = false;            // resources ready
+    bool light_failed = false;
+    int ltw = 0, lth = 0, ldw = 0, ldh = 0;  // depth tensor in / out
+    uint32_t aow = 0, aoh = 0;     // AO image (game orientation)
+    Buf dpk[S], dout[S];
+    Img aoImg[S];
+    Pipe pDpack, pAo;
+    VkShaderModule lmod[2]{};
+    VkDescriptorSet sDpack[S]{}, sAo[S]{};
+    uint64_t dpack_sub[S]{}, ao_sub[S]{};
+    std::atomic<uint64_t> depth_done[S]{};  // seq whose depth is in dout[slot]
+    uint64_t ao_seq[S]{};          // seq whose AO pass has been submitted
+    std::mutex light_mu;
+    std::condition_variable light_cv;
+    struct LightJob { int slot; uint64_t seq, sub; int64_t t; };
+    std::deque<LightJob> light_jobs;
+    std::thread light_thread;
+    std::atomic<float> light_ms{0};
+    float sun[S][3]{};             // per slot: bright distant light source (tensor uv, strength)
+    float sun_ema[3]{0.5f, 0.2f, 0.0f};
+    int ao_flags = 0;              // AO bits for the next render_generated
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkDescriptorSet sLuma[S]{}, sDown[S][MAXL]{}, sMe[S][MAXL]{}, sSmooth[S][MAXL]{}, sPack[S][2]{}, sDec[2]{},
         sWarp[S][2]{};
@@ -370,7 +403,7 @@ VkShaderModule make_module(FgSwapchain *s, const uint32_t *code, size_t bytes) {
 
 // types: 'c' combined image sampler, 's' storage image, 'b' storage buffer
 bool make_layout(FgSwapchain *s, Pipe &p, const char *types, VkShaderStageFlags stage, uint32_t pc_size) {
-    VkDescriptorSetLayoutBinding b[8]{};
+    VkDescriptorSetLayoutBinding b[12]{};
     uint32_t n = (uint32_t)strlen(types);
     for (uint32_t i = 0; i < n; i++) {
         b[i].binding = i;
@@ -435,7 +468,7 @@ bool make_warp(FgSwapchain *s, VkShaderModule vs, VkShaderModule fs) {
     rci.dependencyCount = 1;
     rci.pDependencies = &dep;
     if (f.CreateRenderPass(s->dev, &rci, nullptr, &s->rp) != VK_SUCCESS) return false;
-    if (!make_layout(s, s->pWarp, "cccccbc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
+    if (!make_layout(s, s->pWarp, "cccccbccc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
 
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -503,9 +536,9 @@ Wr SI(const Img &i) { return {Wr::SI, i.view, VK_NULL_HANDLE}; }
 Wr SB(const Buf &b) { return {Wr::SB, VK_NULL_HANDLE, b.buf}; }
 
 void write_set(FgSwapchain *s, VkDescriptorSet set, std::initializer_list<Wr> ws) {
-    VkWriteDescriptorSet w[8]{};
-    VkDescriptorImageInfo ii[8]{};
-    VkDescriptorBufferInfo bi[8]{};
+    VkWriteDescriptorSet w[12]{};
+    VkDescriptorImageInfo ii[12]{};
+    VkDescriptorBufferInfo bi[12]{};
     uint32_t n = 0;
     for (const Wr &x : ws) {
         w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -789,7 +822,7 @@ bool setup(FgSwapchain *s) {
             s->sWarp[b][p] = alloc_set(s, s->pWarp);
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->dummyFlow), C(s->dummyMask),
-                       SB(s->stats), C(s->hist[(b + S - 2) % S])});
+                       SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->dummyMask), C(s->dummyMask)});
         }
     }
 
@@ -947,7 +980,8 @@ bool setup_npu(FgSwapchain *s) {
             write_set(s, s->sPack[b][p], {C(s->hist[a]), C(s->hist[b]), SB(s->pack[p]), C(s->flowFinal[b]), SB(s->prior[p])});
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->npuFlow[p]), C(s->npuMask[p]),
-                       SB(s->stats), C(s->hist[(b + S - 2) % S])});
+                       SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->light ? s->aoImg[a] : s->dummyMask),
+                       C(s->light ? s->aoImg[b] : s->dummyMask)});
         }
     }
     for (int p = 0; p < 2; p++) {
@@ -969,6 +1003,203 @@ bool setup_npu(FgSwapchain *s) {
 }
 
 bool pair_stats(FgSwapchain *s, const Frame &b, double *raw, double *zero, double *motion);
+
+// ------------------------------------------------------------------ neural lighting (experimental)
+// Every captured real frame: GPU packs it (dpack) -> NPU infers normalised inverse depth
+// (KDepthNet, light worker thread) -> GPU computes AO into the frame's history slot (pacer).
+// A frame is shown only with its OWN AO (generated frames warp the AO of A and B with the
+// same vectors as the colours); input latency grows by the pipeline time, display does not lag.
+// light worker: the brightest distant region of this frame (god-ray source), from the depth
+// model's own input colours and output depth; lightly smoothed over frames against flicker
+static void find_sun(FgSwapchain *s, int slot, const _Float16 *rgb, const _Float16 *dep) {
+    const int tw = s->ltw, th = s->lth, dw = s->ldw, dh = s->ldh;
+    const int GX = 48, GY = 20;
+    double sx = 0, sy = 0, sw = 0;
+    for (int gy = 0; gy < GY; gy++)
+        for (int gx = 0; gx < GX; gx++) {
+            float u = (gx + 0.5f) / GX, v = (gy + 0.5f) / GY;
+            int x = (int)(u * tw), y = (int)(v * th);
+            const _Float16 *c = rgb + ((size_t)y * tw + x) * 3;
+            float l = 0.2126f * (float)c[0] + 0.7152f * (float)c[1] + 0.0722f * (float)c[2];
+            float d = (float)dep[(size_t)(int)(v * dh) * dw + (int)(u * dw)];
+            float w = std::max(l - 0.70f, 0.0f) * (d < -0.4f ? 1.0f : 0.0f);  // 0.82 lit only ~5% of game frames
+            sx += w * u; sy += w * v; sw += w;
+        }
+    float st = std::min(1.0f, (float)(sw / (GX * GY * 0.012)));
+    float *e = s->sun_ema;
+    if (sw > 1e-6) {
+        float k = e[2] < 0.05f ? 1.0f : 0.35f;  // jump to a newly appearing source
+        e[0] += k * ((float)(sx / sw) - e[0]);
+        e[1] += k * ((float)(sy / sw) - e[1]);
+    }
+    e[2] += 0.35f * (st - e[2]);
+    s->sun[slot][0] = e[0]; s->sun[slot][1] = e[1]; s->sun[slot][2] = e[2];
+}
+
+void light_worker(FgSwapchain *s) {
+    pthread_setname_np(pthread_self(), "kfg-light");
+    for (;;) {
+        FgSwapchain::LightJob j;
+        {
+            std::unique_lock<std::mutex> lk(s->light_mu);
+            s->light_cv.wait(lk, [&] { return s->stop.load() || !s->light_jobs.empty(); });
+            if (s->stop) return;
+            j = s->light_jobs.front();
+            s->light_jobs.pop_front();
+        }
+        sub_wait(s, j.sub);              // pack done
+        sub_wait(s, s->ao_sub[j.slot]);  // the previous AO pass of this slot has read dout
+        Buf &in = s->dpk[j.slot], &out = s->dout[j.slot];
+        if (!in.coherent) {
+            VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            r.memory = in.mem;
+            r.size = VK_WHOLE_SIZE;
+            s->f->InvalidateMappedMemoryRanges(s->dev, 1, &r);
+        }
+        float ms = 0;
+        if (!s->npu->run_depth(in.map, out.map, &ms)) continue;
+        if (!out.coherent) {
+            VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            r.memory = out.mem;
+            r.size = VK_WHOLE_SIZE;
+            s->f->FlushMappedMemoryRanges(s->dev, 1, &r);
+        }
+        find_sun(s, j.slot, (const _Float16 *)in.map, (const _Float16 *)out.map);
+        s->depth_done[j.slot] = j.seq;
+        float total = (float)((now_ns() - j.t) / 1e6);
+        float prev = s->light_ms.load();
+        s->light_ms = prev == 0 ? total : prev * 0.9f + total * 0.1f;
+        {
+            std::lock_guard<std::mutex> lk(s->in_mu);  // wake the pacer: an AO pass can go out
+        }
+        s->in_cv.notify_all();
+        s->light_cv.notify_all();
+    }
+}
+
+bool setup_light(FgSwapchain *s) {
+    const NpuInfo &di = s->npu->depth_info();
+    s->ltw = di.w; s->lth = di.h; s->ldw = di.ow; s->ldh = di.oh;
+    s->aow = s->transpose ? (uint32_t)s->lth : (uint32_t)s->ltw;
+    s->aoh = s->transpose ? (uint32_t)s->ltw : (uint32_t)s->lth;
+    s->lmod[0] = make_module(s, k_dpack_comp, sizeof(k_dpack_comp));
+    s->lmod[1] = make_module(s, k_ao_comp, sizeof(k_ao_comp));
+    if (!make_compute(s, s->pDpack, s->lmod[0], "cb", sizeof(PcDpack)) ||
+        !make_compute(s, s->pAo, s->lmod[1], "bsb", sizeof(PcAo)))
+        return false;
+    const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    for (int i = 0; i < S; i++) {
+        if (!make_buf(s, s->dpk[i], (di.in_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true) ||
+            !make_buf(s, s->dout[i], (di.out_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false) ||
+            !make_img(s, s->aoImg[i], s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su))
+            return false;
+        s->sDpack[i] = alloc_set(s, s->pDpack);
+        write_set(s, s->sDpack[i], {C(s->hist[i]), SB(s->dpk[i])});
+        s->sAo[i] = alloc_set(s, s->pAo);
+        write_set(s, s->sAo[i], {SB(s->dout[i]), SI(s->aoImg[i]), SB(s->dpk[i])});
+    }
+    VkCommandBuffer cb;
+    int k = sub_begin(s, &cb);
+    for (int i = 0; i < S; i++)
+        img_barrier(s, cb, s->aoImg[i].img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    uint64_t no = sub_end(s, k, 0, nullptr, nullptr, 0, nullptr);
+    sub_wait(s, no);  // every earlier user of the warp sets has finished: rewrite them
+    s->light = true;
+    for (int b = 0; b < S; b++) {
+        int a = (b + S - 1) % S;
+        for (int p = 0; p < 2; p++)
+            write_set(s, s->sWarp[b][p],
+                      {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->tw ? s->npuFlow[p] : s->dummyFlow),
+                       C(s->tw ? s->npuMask[p] : s->dummyMask), SB(s->stats), C(s->hist[(b + S - 2) % S]),
+                       C(s->aoImg[a]), C(s->aoImg[b])});
+    }
+    s->light_thread = std::thread(light_worker, s);
+    LOGI("fg: neural lighting on (depth %dx%d -> %dx%d, AO %ux%u)", s->ltw, s->lth, s->ldw, s->ldh, s->aow, s->aoh);
+    return true;
+}
+
+// pacer: pack a freshly captured frame for the depth model
+void light_pack(FgSwapchain *s, const Frame &fr) {
+    VkCommandBuffer cb;
+    int k = sub_begin(s, &cb);
+    barrier_compute(s, cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    PcDpack pc{s->ltw, s->lth, s->transpose ? 1 : 0, s->srgb ? 1 : 0, 1.0f / s->ext.width, 1.0f / s->ext.height};
+    s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDpack.pipe);
+    s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDpack.layout, 0, 1, &s->sDpack[fr.slot], 0,
+                                nullptr);
+    s->f->CmdPushConstants(cb, s->pDpack.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    s->f->CmdDispatch(cb, groups((uint32_t)s->ltw / 2, 16), groups((uint32_t)s->lth, 8), 1);
+    barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    uint64_t no = sub_end(s, k, 0, nullptr, nullptr, 0, nullptr);
+    s->dpack_sub[fr.slot] = no;
+    {
+        std::lock_guard<std::mutex> lk(s->light_mu);
+        s->light_jobs.push_back({fr.slot, fr.seq, no, now_ns()});
+    }
+    s->light_cv.notify_all();
+}
+
+// pacer: submit AO passes for every slot whose depth arrived
+void light_service(FgSwapchain *s) {
+    for (int i = 0; i < S; i++) {
+        uint64_t d = s->depth_done[i].load();
+        if (!d || d == s->ao_seq[i]) continue;
+        VkCommandBuffer cb;
+        int k = sub_begin(s, &cb);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        // host-written depth in; the previous readers of this slot's AO (fragment) are done
+        s->f->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        const FgConfig &c = s->cfg;
+        PcAo pc{(int32_t)s->aow, (int32_t)s->aoh, s->transpose ? 1 : 0, s->ldw, s->ldh, s->ltw, s->lth, 0,
+                0.035f, c.light_ao_on ? c.light_ao / 100.0f : 0.0f, c.light_bloom_on ? c.light_bloom / 100.0f : 0.0f,
+                c.light_rays_on ? c.light_rays / 100.0f : 0.0f, c.light_refl_on ? c.light_refl / 100.0f : 0.0f,
+                s->sun[i][0], s->sun[i][1], s->sun[i][2]};
+        s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.pipe);
+        s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.layout, 0, 1, &s->sAo[i], 0, nullptr);
+        s->f->CmdPushConstants(cb, s->pAo.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        s->f->CmdDispatch(cb, groups(s->aow, 16), groups(s->aoh, 8), 1);
+        barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        s->ao_sub[i] = sub_end(s, k, 0, nullptr, nullptr, 0, nullptr);
+        s->ao_seq[i] = d;
+    }
+}
+
+// pacer: make sure fr's AO pass is submitted, waiting for the NPU up to `wait_ns`
+bool light_ready(FgSwapchain *s, const Frame &fr, int64_t wait_ns) {
+    if (!s->light || fr.slot < 0) return false;
+    const int64_t end = now_ns() + wait_ns;
+    for (;;) {
+        light_service(s);
+        if (s->ao_seq[fr.slot] == fr.seq) return true;
+        if (now_ns() >= end) return false;
+        std::unique_lock<std::mutex> lk(s->light_mu);
+        s->light_cv.wait_for(lk, std::chrono::microseconds(500));
+    }
+}
+
+// AO bits for rendering frame b (and a, for generated frames)
+int light_flags(FgSwapchain *s, const Frame *a, const Frame &b, int64_t wait_ns) {
+    if (!s->light || !s->cfg.light) return 0;
+    int f = 4096;
+    if (!light_ready(s, b, wait_ns)) {
+        if (s->extra_margin < 8000000) s->extra_margin += 250000;  // schedule later next time
+        // like the HDR conversion, the lighting must never drop out for a frame (a visible
+        // blink): use the previous frame's (bound as A for this slot) when it is recent
+        const int ps = b.slot >= 0 ? (b.slot + S - 1) % S : -1;
+        if (ps < 0 || !s->ao_seq[ps] || s->ao_seq[ps] + 3 < b.seq) return 0;
+        s->st.light_reuse++;
+        f |= 32768;
+        if (s->cfg.light_debug) f |= 8192;
+        return f;
+    }
+    if (!a || a->slot < 0 || s->ao_seq[a->slot] != a->seq) f |= 16384;
+    if (s->cfg.light_debug) f |= 8192;
+    return f;
+}
 
 // ------------------------------------------------------------------ flow
 void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
@@ -1365,7 +1596,8 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
         pw.hdr_tf = cfg.hdr_tf ? 1 : 0;
     }
     if (s->srgb) flags |= 256;
-    if (copy) flags = 2048 | (flags & (128 | 256));
+    flags |= s->ao_flags;
+    if (copy) flags = 2048 | (flags & (128 | 256 | 4096 | 8192 | 16384));
     pw.flags = flags;
     pw.gw = (int32_t)s->gw[s->jf];
     pw.gh = (int32_t)s->gh[s->jf];
@@ -1403,7 +1635,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
     int n = snprintf(buf, sizeof(buf),
                      "state=%d\nsrc_fps=%.1f\nout_fps=%.1f\nreal=%u\ngen=%u\ndropped=%u\nstarved=%u\nnpu=%s\n"
                      "npu_ms=%.2f\nnpu_used=%u\nnpu_late=%u\nengine=%d\nmode=%d\nsize=%ux%u\nrefresh=%.1f\n"
-                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\nreleased=%u\nhistory=%zu\npresent_paths=%u/%u/%u/%u/%u\n",
+                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\nreleased=%u\nhistory=%zu\npresent_paths=%u/%u/%u/%u/%u\nlight_ms=%.2f\nlight_reuse=%u\nlight_sun=%.2f\n",
                      s->st.state.load(), s->st.src_fps.load(), out_fps, real, gen, s->st.dropped.load(),
                      s->st.starved.load(),
                      !s->npu_on                                    ? "off"
@@ -1416,7 +1648,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
                      s->ext.width, s->ext.height, s->refresh ? 1e9 / s->refresh : 0.0,
                      s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load(), s->last_zero, s->last_motion, s->st.released.load(), s->frames.size(), g_kfg_present_paths[0].load(),
                      g_kfg_present_paths[1].load(), g_kfg_present_paths[2].load(), g_kfg_present_paths[3].load(),
-                     g_kfg_present_paths[4].load());
+                     g_kfg_present_paths[4].load(), s->light_ms.load(), s->st.light_reuse.load(), s->sun_ema[2]);
     std::string tmp = s->stats_path + ".tmp";
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
@@ -1535,6 +1767,33 @@ void hdr_live(FgSwapchain *s) {
     c.hdr_sat = std::clamp(sat, 50, 150);
     LOGI("fg: HDR live %s peak %d white %d boost %d gamma %d contrast %d sat %d", c.hdr ? "on" : "off", c.hdr_peak,
          c.hdr_white, c.hdr_boost, c.hdr_gamma, c.hdr_contrast, c.hdr_sat);
+}
+
+// in-game lighting switches (HUD panel): debug.kamifg.light = "<pkg> on ao refl bloom rays"
+void light_live(FgSwapchain *s) {
+    static const prop_info *pi = nullptr;
+    static int64_t next_find = 0;
+    if (!pi) {
+        const int64_t t = now_ns();
+        if (t < next_find) return;
+        next_find = t + 1000000000LL;
+        pi = __system_property_find("debug.kamifg.light");
+        if (!pi) { s->light_live_seen = true; return; }
+    }
+    uint32_t serial = __system_property_serial(pi);
+    if (!s->light_live_seen) { s->light_live_seen = true; s->light_live_serial = serial; return; }
+    if (serial == s->light_live_serial) return;
+    s->light_live_serial = serial;
+    char val[PROP_VALUE_MAX] = {}, pkg[PROP_VALUE_MAX] = {};
+    __system_property_read_callback(pi, [](void *c, const char *, const char *v, uint32_t) {
+        strncpy((char *)c, v, PROP_VALUE_MAX - 1); }, val);
+    int on, ao, refl, bloom, rays;
+    if (sscanf(val, "%91s %d %d %d %d %d", pkg, &on, &ao, &refl, &bloom, &rays) != 6) return;
+    if (strcmp(pkg, s->cfg.package) != 0) return;
+    FgConfig &c = s->cfg;
+    c.light = on != 0; c.light_ao_on = ao != 0; c.light_refl_on = refl != 0; c.light_bloom_on = bloom != 0;
+    c.light_rays_on = rays != 0;
+    LOGI("fg: lighting live %s (ao %d refl %d bloom %d rays %d)", c.light ? "on" : "off", ao, refl, bloom, rays);
 }
 
 void vote_frame_rate(FgSwapchain *s) {
@@ -1683,9 +1942,10 @@ void pacer_main(FgSwapchain *s) {
                     lk.unlock();
                     Frame *pv = s->frames.size() >= 2 ? &s->frames[s->frames.size() - 2] : nullptr;
                     // HDR without generation: only the conversion runs, no motion search
-                    const bool flow_needed = s->fg_mode || s->want_since || !s->cfg.hdr;
+                    const bool flow_needed = s->fg_mode || s->want_since || !(s->cfg.hdr || (s->light && s->cfg.light));
                     if (flow_needed && pv && pv->slot >= 0 && pv->seq + 1 == fr.seq) submit_flow(s, *pv, fr);
                     else consume_capture(s, fr);
+                    if (s->light && s->cfg.light) light_pack(s, fr);
                     lk.lock();
                 }
             }
@@ -1703,6 +1963,13 @@ void pacer_main(FgSwapchain *s) {
             }
         }
         if (s->npu_on && s->npu && s->npu->failed()) s->npu_on = false;
+        if (cfg.light && !s->light && s->npu) s->npu->request_depth();
+        if (cfg.light && !s->light && !s->light_failed && s->npu && s->npu->depth_ready()) {
+            if (!setup_light(s)) {
+                LOGW("fg: neural lighting resources failed");
+                s->light_failed = true;
+            }
+        }
 
         // ---- display rate: re-read twice a second, re-vote when generation starts
         if (now - s->refresh_t > 500000000LL) {
@@ -1712,6 +1979,7 @@ void pacer_main(FgSwapchain *s) {
         }
 
         hdr_live(s);  // in-game HDR panel (one atomic read per loop when unchanged)
+        light_live(s);
         if (s->npu) s->npu->maybe_recheck();
 
         // ---- mode decision (hysteresis)
@@ -1730,7 +1998,8 @@ void pacer_main(FgSwapchain *s) {
         if (cfg.hdr && (s->hdr_on == -1 || s->hdr_on == 0) && s->result.load() >= 0) hdr_set(s, true);
         else if (!cfg.hdr && s->hdr_on == 1) hdr_set(s, false);  // switched off live
         const bool hdr_conv = cfg.hdr && s->hdr_on == 1;
-        s->capture_on = want || s->fg_mode || hdr_conv;
+        const bool lit = s->light && cfg.light;
+        s->capture_on = want || s->fg_mode || hdr_conv || lit;
         // time hysteresis: a source rate hovering around the target must not flip the mode
         // every frame (each flip is a visible hitch); only a stalled/failed game switches at once
         if (want != s->fg_mode && !hard_off) {
@@ -1755,7 +2024,10 @@ void pacer_main(FgSwapchain *s) {
             // (HDR: converted on its own application image first)
             for (Frame &fr : s->frames)
                 if (!fr.presented) {
-                    if (!(hdr_conv && fr.slot >= 0 && render_generated(s, fr, fr, 1.0f, 0, &fr, true)))
+                    // neural lighting: the frame waits for its own AO (input latency, no display lag)
+                    s->ao_flags = s->light ? light_flags(s, nullptr, fr, 40000000LL) : 0;
+                    if (!((hdr_conv || s->ao_flags) && fr.slot >= 0 &&
+                          render_generated(s, fr, fr, 1.0f, 0, &fr, true)))
                         present_real(s, fr, 0);
                 }
             while (s->frames.size() > 1) s->frames.pop_front();
@@ -1817,7 +2089,7 @@ void pacer_main(FgSwapchain *s) {
                 if (&fr == b) break;
                 if (!fr.presented) older_pending = true;
             }
-            if (!older_pending && !cfg.hdr && pair_static(s, *b)) {
+            if (!older_pending && !cfg.hdr && !lit && pair_static(s, *b)) {
                 // nothing moves: show the real frame when its time comes, render nothing between
                 if (alpha >= 0.97f && !b->presented) {
                     present_real(s, *b, T);
@@ -1832,6 +2104,7 @@ void pacer_main(FgSwapchain *s) {
                     canvas = &fr;
                     break;
                 }
+            s->ao_flags = s->light ? light_flags(s, a, *b, 12000000LL) : 0;
             if (render_generated(s, *a, *b, alpha, T, canvas) && alpha >= 0.9999f) b->shown = true;
             if (s->stable_ticks++ > 240 && s->extra_margin > 0) {
                 s->extra_margin -= 250000;
@@ -1849,7 +2122,8 @@ void pacer_main(FgSwapchain *s) {
                 static const bool old_behaviour = getenv("KAMIFG_TEST_NORELEASE") != nullptr;
                 if (old_behaviour) break;
 #endif
-                if (!(cfg.hdr && s->hdr_on == 1 && s->frames[0].slot >= 0 &&
+                s->ao_flags = s->light ? light_flags(s, nullptr, s->frames[0], 0) : 0;
+                if (!((s->ao_flags || (cfg.hdr && s->hdr_on == 1)) && s->frames[0].slot >= 0 &&
                       render_generated(s, s->frames[0], s->frames[0], 1.0f, T, &s->frames[0], true)))
                     present_real(s, s->frames[0], T);
                 s->st.released++;
@@ -1989,6 +2263,8 @@ void fg_swapchain_destroy(FgSwapchain *s) {
     s->npu_cv.notify_all();
     if (s->pacer.joinable()) s->pacer.join();
     if (s->npu_thread.joinable()) s->npu_thread.join();
+    s->light_cv.notify_all();
+    if (s->light_thread.joinable()) s->light_thread.join();
     {
         // a later SDR swapchain on this window must not stay tagged HDR -- unless a newer
         // swapchain of ours already took the window over (recreation: no SDR flash)
@@ -2038,6 +2314,13 @@ void fg_swapchain_destroy(FgSwapchain *s) {
         if (p == 0) free_img(s, s->npuFb);
         free_img(s, s->npuMask[p]);
     }
+    for (int i = 0; i < S; i++) {
+        free_buf(s, s->dpk[i]);
+        free_buf(s, s->dout[i]);
+        free_img(s, s->aoImg[i]);
+    }
+    for (VkShaderModule m : s->lmod)
+        if (m) f.DestroyShaderModule(dev, m, nullptr);
     for (int k = 0; k < ACQ; k++)
         if (s->acqSem[k]) f.DestroySemaphore(dev, s->acqSem[k], nullptr);
     for (VkSemaphore x : s->presentSem) f.DestroySemaphore(dev, x, nullptr);
@@ -2049,7 +2332,7 @@ void fg_swapchain_destroy(FgSwapchain *s) {
     if (s->capPool) f.DestroyCommandPool(dev, s->capPool, nullptr);
     if (s->ourPool) f.DestroyCommandPool(dev, s->ourPool, nullptr);
     if (s->dpool) f.DestroyDescriptorPool(dev, s->dpool, nullptr);
-    Pipe *pipes[] = {&s->pLuma, &s->pDown, &s->pMe, &s->pSmooth, &s->pPack, &s->pDec, &s->pWarp};
+    Pipe *pipes[] = {&s->pLuma, &s->pDown, &s->pMe, &s->pSmooth, &s->pPack, &s->pDec, &s->pWarp, &s->pDpack, &s->pAo};
     for (Pipe *p : pipes) {
         if (p->pipe) f.DestroyPipeline(dev, p->pipe, nullptr);
         if (p->layout) f.DestroyPipelineLayout(dev, p->layout, nullptr);
@@ -2133,7 +2416,7 @@ VkResult fg_swapchain_present(FgSwapchain *s, VkQueue app_queue, uint32_t family
         uint64_t prev_occupant = fr.seq - S, need = s->oldest_needed.load();
         // HDR: an uncaptured frame would reach the HDR-tagged window with unconverted SDR
         // pixels (a visible brightness flash); wait briefly for the pacer to free the slot
-        if (need && prev_occupant >= need && s->hdr_on == 1)
+        if (need && prev_occupant >= need && (s->hdr_on == 1 || (s->light && s->cfg.light)))
             for (int i = 0; i < 30 && (need = s->oldest_needed.load()) && prev_occupant >= need; i++) usleep(500);
         if (need && prev_occupant >= need) {
             capture = false;

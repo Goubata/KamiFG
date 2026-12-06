@@ -46,12 +46,23 @@ public:
     }
     void set_perf(int perf);
 
+    // experimental neural lighting: single-frame inverse depth (KDepthNet), if the model exists
+    bool depth_ready() const { return ready() && depth_ok_.load(); }
+    void request_depth();
+    const NpuInfo &depth_info() const { return dinfo_; }
+    bool run_depth(const void *in, void *out, float *ms);
+
     struct Impl;
 
 private:
     NpuFlow() = default;
     void init_thread(int model_choice, int perf, std::string cache_dir);
     bool init(int model_choice, int perf, const std::string &cache_dir, bool bundled_only, bool *retry_bundled);
+    bool init_depth(const std::string &cache_dir);
+    std::atomic<bool> depth_ok_{false};
+    std::atomic<int> depth_state_{0};
+    std::string cache_dir_;
+    NpuInfo dinfo_;
 
     std::atomic<int> state_{0};
     NpuInfo info_;
