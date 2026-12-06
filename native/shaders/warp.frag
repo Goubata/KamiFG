@@ -257,13 +257,41 @@ vec3 to_hdr(vec3 c) {
 // 4096: multiply ambient occlusion; it moves with the same vectors as the colours, so a
 // generated frame's shading matches its own content. 16384: A's AO not available (use B's).
 // 32768: B's not ready in time (use A's, the previous frame's) so the lighting never blinks.
+// joint bilateral upsample: the lighting is computed at a low resolution; each of the four
+// surrounding lighting texels counts only as far as the full-resolution colour at its centre
+// matches this pixel's colour, so shadows and reflections stop at object outlines instead of
+// bleeding over them as a soft haze
+vec4 lit_up(mediump sampler2D Lt, mediump sampler2D Col, vec2 pos) {
+    vec2 ls = vec2(textureSize(Lt, 0));
+    vec2 uv = pos * pc.inv_size;
+    vec3 cp = texture(Col, uv).rgb;
+    vec2 x = uv * ls - 0.5;
+    ivec2 i0 = ivec2(floor(x));
+    vec2 f = x - vec2(i0);
+    vec4 acc = vec4(0.0);
+    float wsum = 0.0;
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 q = clamp(i0 + o, ivec2(0), ivec2(ls) - 1);
+        float wb = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        vec3 cq = texture(Col, (vec2(q) + 0.5) / ls).rgb;
+        vec3 d = abs(cq - cp);
+        float wc = exp(-14.0 * (d.r + d.g + d.b));
+        float w = wb * wc + 1e-4 * wb;
+        acc += texelFetch(Lt, q, 0) * w;
+        wsum += w;
+    }
+    return acc / wsum;
+}
+
+// 4096: lighting; it moves with the same vectors as the colours, so a generated frame's
+// shading matches its own content. 16384: A's not available (use B's). 32768: B's not ready
+// in time (use A's, the previous frame's) so the lighting never blinks.
 void apply_ao() {
     vec2 p = gl_FragCoord.xy;
-    vec4 lb = texture(AoB, (p + g_fb) * pc.inv_size);
-    vec4 la = (pc.flags & 16384) != 0 ? lb : texture(AoA, (p + g_fa) * pc.inv_size);
-    if ((pc.flags & 32768) != 0) lb = la;  // this frame's lighting is late: the previous frame's
+    bool useA = (pc.flags & 32768) != 0 || ((pc.flags & 16384) == 0 && g_wb < 0.5);
     // the nearer frame's lighting only: blending two frames' shadows would draw them twice
-    vec4 l = g_wb < 0.5 ? la : lb;  // a: multiplier (AO, reflection blend), rgb: added linear light
+    vec4 l = useA ? lit_up(AoA, A, p + g_fa) : lit_up(AoB, B, p + g_fb);  // a: multiplier, rgb: added light
     if ((pc.flags & 8192) != 0) {  // debug: the lighting alone on grey
         outColor.rgb = linear_to_srgb(vec3(0.18) * l.a + l.rgb);
         if ((pc.flags & 256) != 0) outColor.rgb = srgb_to_linear(outColor.rgb);

@@ -1174,7 +1174,7 @@ void light_service(FgSwapchain *s) {
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         const FgConfig &c = s->cfg;
         PcAo pc{(int32_t)s->aow, (int32_t)s->aoh, s->transpose ? 1 : 0, s->ldw, s->ldh, s->ltw, s->lth, 0,
-                0.035f, c.light_ao_on ? c.light_ao / 100.0f : 0.0f, c.light_bloom_on ? c.light_bloom / 100.0f : 0.0f,
+                0.022f, c.light_ao_on ? c.light_ao / 100.0f : 0.0f, c.light_bloom_on ? c.light_bloom / 100.0f : 0.0f,
                 c.light_rays_on ? c.light_rays / 100.0f : 0.0f, c.light_refl_on ? c.light_refl / 100.0f : 0.0f,
                 s->sun[i][0], s->sun[i][1], s->sun[i][2],
                 s->last_zero > 0.008 ? 1.0f : 0.0f,  // the picture changes: camera / scene moving

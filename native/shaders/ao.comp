@@ -92,11 +92,11 @@ void main() {
                 float f = float(j) / 3.0;
                 float diff = dep(tuv + dir * rr * f) - d0;
                 // nearer neighbour occludes; huge jumps are silhouettes (no contact): fade out
-                float o = smoothstep(0.04, 0.45, diff) * (1.0 - smoothstep(1.2, 2.5, diff));
-                occ += o * (1.15 - f * 0.5);
+                float o = smoothstep(0.04, 0.45, diff) * (1.0 - smoothstep(1.0, 2.0, diff));
+                occ += o * (1.3 - f * 0.9);  // contact-weighted: close occluders dominate (no broad haze)
             }
         }
-        occ /= 8.0 * 2.15;
+        occ /= 8.0 * 1.9;
         ao = 1.0 - pc.strength * clamp(occ * 1.6, 0.0, 1.0);
     }
 
@@ -213,8 +213,8 @@ void main() {
     // estimate's jitter must not make shadows and reflections swim -- keep most of the
     // previous frame's lighting there (moving content takes the new value at once)
     if (pc.prevok != 0) {
-        float still = 1.0 - smoothstep(0.01, 0.05, change);
-        L = mix(L, imageLoad(PrevL, g), 0.8 * still);
+        float still = 1.0 - smoothstep(0.004, 0.02, change);  // truly unchanged only: no trails behind moving things
+        L = mix(L, imageLoad(PrevL, g), 0.7 * still);
     }
     // stored un-gated (the history stays valid); gating applied on output via alpha below
     imageStore(Ao, g, mix(L, vec4(0.0, 0.0, 0.0, 1.0), ui));
