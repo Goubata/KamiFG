@@ -39,6 +39,7 @@ public:
     bool calibrated() const { return calibrated_.load(); }
     bool trusted() const { return trusted_.load(); }
     void calibrate(const uint8_t *in, const uint8_t *out);
+    void maybe_recheck();
     NpuLayout layout() {
         std::lock_guard<std::mutex> lk(cal_mu_);
         return layout_;
@@ -63,4 +64,6 @@ private:
     double cal_err_[64] = {};
     double cal_zero_ = 0;
     int cal_pairs_ = 0, cal_seen_ = 0;
+    int rechecks_ = 0;
+    int64_t untrusted_t_ = 0;
 };

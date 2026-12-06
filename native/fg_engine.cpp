@@ -1033,7 +1033,7 @@ void submit_flow(FgSwapchain *s, Frame &a, Frame &b) {
     // confidence gate: when the GPU search explained the previous pair almost perfectly
     // there is nothing for the NPU to correct -- skip it (power), but keep every 4th pair
     // so the feedback loop and the trust statistics stay fresh
-    if (npu_job && s->cfg.npu_auto && s->npu->calibrated() && (b.seq & 3) != 0) {
+    if (npu_job && s->cfg.npu_auto && s->cfg.engine != FG_ENGINE_NPU && s->npu->calibrated() && (b.seq & 3) != 0) {
         double raw = 0, zero = 0;
         if (pair_stats(s, a, &raw, &zero, nullptr) && raw < 0.004 && raw < zero * 0.35) {
             npu_job = false;
@@ -1463,6 +1463,12 @@ void *libandroid() {
     return h ? h : RTLD_DEFAULT;
 }
 
+// The swapchain that currently owns each window's dataspace. A game that recreates its
+// swapchain destroys the old one after creating the new: the old one must neither switch the
+// window back to SDR nor hand its HDR dataspace to the new one as the "original" value.
+static std::mutex g_win_mu;
+static std::vector<std::pair<ANativeWindow *, FgSwapchain *>> g_win_owner;
+
 void hdr_set(FgSwapchain *s, bool on) {
     if ((int)on == s->hdr_on) return;
     if (!s->win) {
@@ -1706,6 +1712,7 @@ void pacer_main(FgSwapchain *s) {
         }
 
         hdr_live(s);  // in-game HDR panel (one atomic read per loop when unchanged)
+        if (s->npu) s->npu->maybe_recheck();
 
         // ---- mode decision (hysteresis)
         O = output_period(s);
@@ -1950,6 +1957,24 @@ FgSwapchain *fg_swapchain_create(DeviceData *dd, VkSwapchainKHR sc, const VkSwap
         s->npu_thread = std::thread(npu_worker, s);
     }
     s->ok = true;
+    if (s->win) {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        bool found = false;
+        for (auto &o : g_win_owner)
+            if (o.first == s->win) {
+                // inherit the window's real original dataspace from the swapchain it replaces
+                if (o.second->ds_orig >= 0) s->ds_orig = o.second->ds_orig;
+                o.second = s;
+                found = true;
+            }
+        if (!found) g_win_owner.push_back({s->win, s});
+        // HDR at once, before the first present: waiting for the pacer showed the first
+        // frames of every recreated swapchain in SDR
+        if (s->cfg.hdr) {
+            hdr_set(s, true);
+            if (s->hdr_on == 1) s->capture_on = true;
+        }
+    }
     s->pacer = std::thread(pacer_main, s);
     LOGI("fg: swapchain %ux%u fmt=%d images=%zu levels=%d final=L%d refresh=%.1fHz engine=%d mode=%d target=%d",
          s->ext.width, s->ext.height, s->fmt, s->scimg.size(), s->nlev, s->jf, s->refresh ? 1e9 / s->refresh : 0.0,
@@ -1964,7 +1989,19 @@ void fg_swapchain_destroy(FgSwapchain *s) {
     s->npu_cv.notify_all();
     if (s->pacer.joinable()) s->pacer.join();
     if (s->npu_thread.joinable()) s->npu_thread.join();
-    if (s->hdr_on == 1) hdr_set(s, false);  // a later SDR swapchain on this window must not stay tagged HDR
+    {
+        // a later SDR swapchain on this window must not stay tagged HDR -- unless a newer
+        // swapchain of ours already took the window over (recreation: no SDR flash)
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        bool owner = false;
+        for (size_t i = 0; i < g_win_owner.size(); i++)
+            if (g_win_owner[i].second == s) {
+                owner = true;
+                g_win_owner.erase(g_win_owner.begin() + i);
+                break;
+            }
+        if (s->hdr_on == 1 && owner) hdr_set(s, false);
+    }
     auto &f = *s->f;
     VkDevice dev = s->dev;
     {
@@ -2094,6 +2131,10 @@ VkResult fg_swapchain_present(FgSwapchain *s, VkQueue app_queue, uint32_t family
     // few frames behind under load): present this one frame as is instead
     if (capture && fr.seq > (uint64_t)S) {
         uint64_t prev_occupant = fr.seq - S, need = s->oldest_needed.load();
+        // HDR: an uncaptured frame would reach the HDR-tagged window with unconverted SDR
+        // pixels (a visible brightness flash); wait briefly for the pacer to free the slot
+        if (need && prev_occupant >= need && s->hdr_on == 1)
+            for (int i = 0; i < 30 && (need = s->oldest_needed.load()) && prev_occupant >= need; i++) usleep(500);
         if (need && prev_occupant >= need) {
             capture = false;
             s->st.dropped++;

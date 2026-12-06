@@ -111,6 +111,15 @@ while true; do
         [ -n "$hz" ] && want="$pkg:$hz"
         break
     done
+    # a screen recorder (its dialog or floating controls) can take the focus while the game
+    # keeps rendering in front: the HUD stays while the game's frame statistics are fresh
+    if [ -z "$fg" ] && [ -n "$hud_pkg" ]; then
+        sf=/data/data/$hud_pkg/cache/kamifg_stats
+        if [ -f "$sf" ] && [ $(( $(date +%s) - $(stat -c %Y "$sf" 2>/dev/null || echo 0) )) -le 3 ]; then
+            fg="$hud_pkg"
+            [ -z "$want" ] && [ -n "$applied" ] && want="$applied"
+        fi
+    fi
     # leaving needs 2 s in a row (app-switch transitions can briefly focus something else)
     if [ -z "$want" ] && [ -n "$applied" ]; then
         miss=$((${miss:-0} + 1))

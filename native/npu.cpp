@@ -812,13 +812,36 @@ static inline float h2f(uint16_t h) {
     return (float)v;
 }
 
+static int64_t mono_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// A rejection is not final: the scene that was measured may not be representative (menu,
+// cut-scene, loading). The check runs again a few times during the session.
+void NpuFlow::maybe_recheck() {
+    if (!calibrated_.load() || trusted_.load()) return;
+    std::lock_guard<std::mutex> lk(cal_mu_);
+    if (rechecks_ >= 4 || !untrusted_t_ || mono_ns() - untrusted_t_ < 45000000000LL) return;
+    rechecks_++;
+    cal_err_[0] = 0;
+    cal_zero_ = 0;
+    cal_pairs_ = 0;
+    cal_seen_ = 0;
+    untrusted_t_ = 0;
+    calibrated_ = false;
+    LOGI("npu: trust check again (%d/4)", rechecks_);
+}
+
 void NpuFlow::calibrate(const uint8_t *in, const uint8_t *out) {
     if (calibrated_.load() || !ready()) return;
     std::lock_guard<std::mutex> lk(cal_mu_);
-    if (!g_cfg.npu_auto) {  // automatic choice switched off by the user: always use the NPU
+    if (!g_cfg.npu_auto || g_cfg.engine == FG_ENGINE_NPU) {
+        // automatic choice switched off, or the NPU-only engine chosen: always use the NPU
         trusted_ = true;
         calibrated_ = true;
-        LOGI("npu: automatic NPU/GPU choice off -> NPU flow always active");
+        LOGI("npu: %s -> NPU flow always active", g_cfg.npu_auto ? "NPU engine selected" : "automatic NPU/GPU choice off");
         return;
     }
     const int w = info_.w, h = info_.h, ow = info_.ow, oh = info_.oh;
@@ -849,10 +872,13 @@ void NpuFlow::calibrate(const uint8_t *in, const uint8_t *out) {
     }
     cal_err_[0] += err / ns;
     cal_zero_ += zmean;
-    if (++cal_pairs_ < 6) return;
+    // 16 moving pairs: six (the old count) were often all from a menu or a loading
+    // screen right after launch and rejected the NPU for the whole session
+    if (++cal_pairs_ < 16) return;
     double ratio = cal_err_[0] / cal_zero_;
     trusted_ = ratio < 0.8;
     calibrated_ = true;
+    untrusted_t_ = trusted_ ? 0 : mono_ns();
     LOGI("npu: trust check err/zero=%.3f over %d moving pairs -> %s", ratio, cal_pairs_,
          trusted_ ? "NPU flow active" : "NOT trusted (GPU flow only)");
 }

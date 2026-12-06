@@ -376,15 +376,27 @@ class OverlayService : Service() {
         return b
     }
 
+    private var gamePkg: String? = null
+
     private fun poll() {
         var lastPkg: String? = null
         var tick = 0
         while (running) {
             if (tick++ % 4 == 0) lastPkg = foreground()
-            val pkg = lastPkg
+            fun fresh(p: String?) = p?.let { if (it.matches(Regex("[A-Za-z0-9._]+"))) Store.stats(it, sh) else null }
+                ?.takeIf { (it["age"]?.toIntOrNull() ?: 99) <= 2 }
+            var pkg = lastPkg
+            var s = fresh(pkg)
+            // a screen recorder, its permission dialog or a floating window can take the
+            // "resumed" slot while the game keeps rendering: stay with the game as long as
+            // its frame statistics are fresh (only written while it presents frames)
+            if (s == null && gamePkg != null && gamePkg != pkg) {
+                s = fresh(gamePkg)
+                if (s != null) pkg = gamePkg
+            }
+            if (s != null) gamePkg = pkg
             curPkg = pkg
-            val s = pkg?.let { if (it.matches(Regex("[A-Za-z0-9._]+"))) Store.stats(it, sh) else null }
-            val live = s != null && (s["age"]?.toIntOrNull() ?: 99) <= 2
+            val live = s != null
             if (live) {
                 val r = s!!["real"]?.toLongOrNull() ?: 0
                 val g = s["gen"]?.toLongOrNull() ?: 0
