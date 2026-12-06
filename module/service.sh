@@ -31,6 +31,11 @@ chmod 0755 "$DST" "$DST/lib" "$DST/models"
 chmod 0644 "$DST"/lib/* "$DST"/models/* 2>/dev/null
 chcon -R u:object_r:apk_data_file:s0 "$DST" 2>/dev/null
 
+# ログ出力ディレクトリは無条件に作成し（hud.txt 等でも使用）、再実行時の多重 logcat を整理する
+# 常駐 logcat の起動・停止は debug_log 設定の動的変更に追従できるよう kamifg-watch.sh 側で一元管理する
+mkdir -p /data/adb/kamifg/log
+pkill -f 'logcat .*kamifg/log/kamifg[.]log' 2>/dev/null
+
 # per-app refresh-rate lock daemon
 chmod 0755 "$MODDIR/kamifg-watch.sh"
 pkill -f kamifg-watch.sh 2>/dev/null
@@ -53,13 +58,3 @@ setsid sh "$MODDIR/kamifg-watch.sh" </dev/null >/dev/null 2>&1 &
   fi
   appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow 2>/dev/null
 ) &
-
-# 再実行時の多重起動を防ぎつつ、debug_log=1 が有効な場合のみ常駐 logcat を起動する
-pkill -f 'logcat .*kamifg/log/kamifg[.]log' 2>/dev/null
-if grep -q '^debug_log=1' /data/adb/kamifg/global.conf /data/adb/kamifg/apps/*.conf 2>/dev/null; then
-  (
-    L=/data/adb/kamifg/log
-    mkdir -p "$L"
-    exec logcat -v threadtime -s kamifg:V -f "$L/kamifg.log" -r 1024 -n 2 >/dev/null 2>&1
-  ) </dev/null >/dev/null 2>&1 &
-fi

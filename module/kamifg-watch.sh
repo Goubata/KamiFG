@@ -67,6 +67,66 @@ apply() {  # $1 = Hz
     [ -n "$id" ] && service call SurfaceFlinger 1035 i32 "$id" >/dev/null 2>&1
 }
 
+# global.conf または apps/*.conf のいずれかで debug_log が有効かを判定する
+# native/config.cpp と同様に前後空白・#コメント・大文字小文字（1/true/on/yes）を許容し、各ファイル最終行を採用する
+debug_log_enabled() {
+    for f in "$D/global.conf" "$D"/apps/*.conf; do
+        [ -f "$f" ] || continue
+        val=$(awk -F= '
+            {
+                sub(/#.*/, "")
+                if (NF < 2) next
+                k = $1
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                if (k != "debug_log") next
+                v = substr($0, index($0, "=") + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                last = tolower(v)
+            }
+            END { print last }
+        ' "$f" 2>/dev/null)
+        case "$val" in
+            1|true|on|yes) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# 設定ファイルの更新に合わせて常駐 logcat の起動・停止を動的に追従させる
+logcat_pid=""
+logcat_want=0
+last_conf_sig="__init__"
+trap '[ -n "$logcat_pid" ] && kill "$logcat_pid" 2>/dev/null' EXIT TERM INT
+logcat_alive() {
+    [ -n "$logcat_pid" ] && grep -q 'kamifg/log/kamifg\.log' "/proc/$logcat_pid/cmdline" 2>/dev/null
+}
+sync_logcat() {
+    conf_sig=$(stat -c '%Y:%n' "$D/global.conf" "$D/apps" "$D"/apps/*.conf 2>/dev/null)
+    if [ "$conf_sig" = "$last_conf_sig" ]; then
+        if [ "$logcat_want" = 0 ]; then return; fi
+        if logcat_alive; then return; fi
+    else
+        last_conf_sig="$conf_sig"
+        if debug_log_enabled; then logcat_want=1; else logcat_want=0; fi
+    fi
+    if [ "$logcat_want" = 1 ]; then
+        if ! logcat_alive; then
+            [ -n "$logcat_pid" ] && { wait "$logcat_pid" 2>/dev/null; logcat_pid=""; }
+            pkill -f 'logcat .*kamifg/log/kamifg[.]log' 2>/dev/null
+            mkdir -p "$D/log"
+            logcat -v threadtime -s kamifg:V -f "$D/log/kamifg.log" -r 1024 -n 2 </dev/null >/dev/null 2>&1 &
+            logcat_pid=$!
+        fi
+    else
+        if [ -n "$logcat_pid" ]; then
+            kill "$logcat_pid" 2>/dev/null
+            wait "$logcat_pid" 2>/dev/null
+            logcat_pid=""
+        fi
+        pkill -f 'logcat .*kamifg/log/kamifg[.]log' 2>/dev/null
+    fi
+}
+
 # 全バックライトの輝度が 0 なら画面消灯とみなす（読み取れない端末では安全側＝点灯扱い）
 screen_is_off() {
     found=0
@@ -90,6 +150,10 @@ any_configured_running() {
     [ -n "$pkgs" ] && pidof $pkgs >/dev/null 2>&1
 }
 
+# ログディレクトリを無条件に確保し、起動直後の debug_log 設定に合わせて logcat を同期する
+mkdir -p "$D/log"
+sync_logcat
+
 # a lock left over by a crash/reboot is undone first
 restore_state
 
@@ -102,6 +166,7 @@ while true; do
         sleep 10
         continue
     fi
+    sync_logcat
     want=""
     fg=""
     if any_configured_running; then
@@ -173,6 +238,7 @@ while true; do
                 g=$(appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow 2>&1)
                 st=$(am start-foreground-service -n io.kamifg.app/.OverlayService 2>&1 | tail -1)
                 # one line per game start, for the diagnostic log
+                mkdir -p "$D/log"
                 hl=$D/log/hud.txt
                 [ -f $hl ] && [ "$(wc -c < $hl)" -gt 16384 ] && mv -f $hl $hl.old
                 echo "$(date '+%m-%d %T') $fg grant=${g:-ok} now=$(appops get io.kamifg.app SYSTEM_ALERT_WINDOW 2>&1 | head -1) start=$st" >> $hl
