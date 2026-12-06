@@ -239,7 +239,9 @@ class OverlayService : Service() {
         var base = saved
         val row = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
         fun button(t: String, act: () -> Unit) = android.widget.Button(this).apply {
-            text = t; isAllCaps = false; setOnClickListener { act() }
+            text = t; isAllCaps = false; textSize = 12f; minWidth = 0; minimumWidth = 0
+            setPadding((4 * dp).toInt(), paddingTop, (4 * dp).toInt(), paddingBottom)
+            setOnClickListener { act() }
         }.also { row.addView(it, android.widget.LinearLayout.LayoutParams(0, -2, 1f)) }
         button(tr("保存", "Save")) {
             val toSave = cur
@@ -262,6 +264,15 @@ class OverlayService : Service() {
             sliders.forEach { it() }
             dirty = false
             status.text = tr("保存した値に戻しました", "reverted to saved")
+            pushLive(pkg, cur)
+        }
+        button(tr("初期値", "Defaults")) {
+            // same defaults as the app's "Reset HDR settings" (HDR on/off is kept)
+            cur = cur.copy(hdrWhite = 250, hdrPeak = minOf(1000, maxOf(saved.hdrPanel, 400)), hdrBoost = 100,
+                hdrGamma = 220, hdrContrast = 100, hdrSat = 100)
+            sliders.forEach { it() }
+            dirty = true
+            status.text = tr("初期値に戻しました (保存で確定)", "defaults applied (Save to keep)")
             pushLive(pkg, cur)
         }
         button(tr("閉じる", "Close")) {
