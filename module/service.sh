@@ -54,9 +54,12 @@ setsid sh "$MODDIR/kamifg-watch.sh" </dev/null >/dev/null 2>&1 &
   appops set io.kamifg.app SYSTEM_ALERT_WINDOW allow 2>/dev/null
 ) &
 
-# KamiFG's own log lines are kept from boot on (small ring, survives logcat buffer floods)
-(
-  L=/data/adb/kamifg/log
-  mkdir -p $L
-  exec logcat -v threadtime -s kamifg:V -f $L/kamifg.log -r 1024 -n 2 >/dev/null 2>&1
-) </dev/null >/dev/null 2>&1 &
+# 再実行時の多重起動を防ぎつつ、debug_log=1 が有効な場合のみ常駐 logcat を起動する
+pkill -f 'logcat .*kamifg/log/kamifg[.]log' 2>/dev/null
+if grep -q '^debug_log=1' /data/adb/kamifg/global.conf /data/adb/kamifg/apps/*.conf 2>/dev/null; then
+  (
+    L=/data/adb/kamifg/log
+    mkdir -p "$L"
+    exec logcat -v threadtime -s kamifg:V -f "$L/kamifg.log" -r 1024 -n 2 >/dev/null 2>&1
+  ) </dev/null >/dev/null 2>&1 &
+fi

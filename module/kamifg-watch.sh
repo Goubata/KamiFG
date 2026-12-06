@@ -67,50 +67,86 @@ apply() {  # $1 = Hz
     [ -n "$id" ] && service call SurfaceFlinger 1035 i32 "$id" >/dev/null 2>&1
 }
 
+# 全バックライトの輝度が 0 なら画面消灯とみなす（読み取れない端末では安全側＝点灯扱い）
+screen_is_off() {
+    found=0
+    for bl in /sys/class/backlight/*/brightness /sys/class/leds/lcd-backlight/brightness; do
+        [ -r "$bl" ] || continue
+        found=1
+        val=$(cat "$bl" 2>/dev/null)
+        [ "$val" != "0" ] && return 1
+    done
+    [ "$found" = 1 ]
+}
+
+# 設定済みゲームのいずれかが起動中かを pidof 1 回で判定する
+any_configured_running() {
+    pkgs=""
+    for f in $D/apps/*.conf; do
+        [ -f "$f" ] || continue
+        p=${f##*/}; p=${p%.conf}
+        pkgs="$pkgs $p"
+    done
+    [ -n "$pkgs" ] && pidof $pkgs >/dev/null 2>&1
+}
+
 # a lock left over by a crash/reboot is undone first
 restore_state
 
 hud_pkg=""
 hud_tick=0
 while true; do
+    # 画面消灯中かつロック・HUD・復帰確認がいずれも非アクティブならポーリングを休止する
+    if [ -z "$applied" ] && [ -z "$hud_pkg" ] && [ "${verify:-0}" -le 0 ] && screen_is_off; then
+        hud_seen=""; hud_stable=0
+        sleep 10
+        continue
+    fi
     want=""
     fg=""
-    if grep -q '^enabled=0' $D/global.conf 2>/dev/null; then master=0; else master=1; fi
-    # the focused app as the window manager sees it (a backgrounded game can keep
-    # oom_score_adj 0 on some ROMs / with game modes, which left the refresh lock on)
-    top=$(dumpsys window displays 2>/dev/null | grep -m1 'mFocusedApp=' | sed -n 's/.* u[0-9]* \([^/ ]*\)\/.*/\1/p')
-    for f in $D/apps/*.conf; do
-        [ -f "$f" ] || continue
-        pkg=${f##*/}; pkg=${pkg%.conf}
-        on=0
-        [ "$master" = 1 ] && grep -q '^enabled=1' "$f" && on=1
-        front=0
-        if [ -n "$top" ]; then
-            [ "$pkg" = "$top" ] && pidof "$pkg" >/dev/null 2>&1 && front=1
-        else  # window manager not readable from here: fall back to the process priority
-            # of the app process itself (a zygote child): games fork helper processes with the
-            # same name that keep oom_score_adj 0 after the game went to the background
-            zy=" $(pidof zygote64 zygote 2>/dev/null) "
-            for pid in $(pidof "$pkg" 2>/dev/null); do
-                pp=$(cut -d' ' -f4 /proc/$pid/stat 2>/dev/null)
-                case "$zy" in *" $pp "*) ;; *) continue ;; esac
-                [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] && { front=1; break; }
-            done
-        fi
-        [ "$front" = 1 ] || continue
-        [ "$on" = 1 ] && fg="$pkg"
-        hz=$(grep -m1 '^refresh_hz=' "$f" | cut -d= -f2); [ -z "$hz" ] && hz=-1
-        if [ "$hz" = "-1" ]; then
-            hz=""
-            if [ "$on" = 1 ] && grep -q '^mode=target' "$f"; then   # auto/multiplier: the panel max is used anyway
-                hz=$(grep -m1 '^target_fps=' "$f" | cut -d= -f2)
+    if any_configured_running; then
+        if grep -q '^enabled=0' $D/global.conf 2>/dev/null; then master=0; else master=1; fi
+        # the focused app as the window manager sees it (a backgrounded game can keep
+        # oom_score_adj 0 on some ROMs / with game modes, which left the refresh lock on)
+        top=$(dumpsys window displays 2>/dev/null | grep -m1 'mFocusedApp=' | sed -n 's/.* u[0-9]* \([^/ ]*\)\/.*/\1/p')
+        for f in $D/apps/*.conf; do
+            [ -f "$f" ] || continue
+            pkg=${f##*/}; pkg=${pkg%.conf}
+            on=0
+            [ "$master" = 1 ] && grep -q '^enabled=1' "$f" && on=1
+            front=0
+            if [ -n "$top" ]; then
+                [ "$pkg" = "$top" ] && pidof "$pkg" >/dev/null 2>&1 && front=1
+            else  # window manager not readable from here: fall back to the process priority
+                # of the app process itself (a zygote child): games fork helper processes with the
+                # same name that keep oom_score_adj 0 after the game went to the background
+                zy=" $(pidof zygote64 zygote 2>/dev/null) "
+                for pid in $(pidof "$pkg" 2>/dev/null); do
+                    pp=$(cut -d' ' -f4 /proc/$pid/stat 2>/dev/null)
+                    case "$zy" in *" $pp "*) ;; *) continue ;; esac
+                    [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] && { front=1; break; }
+                done
             fi
-        elif [ "$hz" = "0" ]; then
-            hz=""
-        fi
-        [ -n "$hz" ] && want="$pkg:$hz"
-        break
-    done
+            [ "$front" = 1 ] || continue
+            [ "$on" = 1 ] && fg="$pkg"
+            hz=$(grep -m1 '^refresh_hz=' "$f" | cut -d= -f2); [ -z "$hz" ] && hz=-1
+            if [ "$hz" = "-1" ]; then
+                hz=""
+                if [ "$on" = 1 ] && grep -q '^mode=target' "$f"; then   # auto/multiplier: the panel max is used anyway
+                    hz=$(grep -m1 '^target_fps=' "$f" | cut -d= -f2)
+                fi
+            elif [ "$hz" = "0" ]; then
+                hz=""
+            fi
+            [ -n "$hz" ] && want="$pkg:$hz"
+            break
+        done
+    elif [ -z "$applied" ] && [ -z "$hud_pkg" ] && [ "${verify:-0}" -le 0 ]; then
+        # 設定済みゲームが 1 つも起動していない間は dumpsys を呼ばず低頻度で待機する
+        hud_seen=""; hud_stable=0
+        sleep 3
+        continue
+    fi
     # leaving needs 2 s in a row (app-switch transitions can briefly focus something else)
     if [ -z "$want" ] && [ -n "$applied" ]; then
         miss=$((${miss:-0} + 1))
