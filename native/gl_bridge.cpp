@@ -117,6 +117,7 @@ struct Bridge {
     ANativeWindow *rwin = nullptr;  // what EGL renders into
     int32_t w = 0, h = 0;
     int interval = 1;               // eglSwapInterval of the game
+    bool tiny = false;              // window still a placeholder (e.g. 8x8): no Vulkan device yet
     int64_t next_swap = 0;          // vsync emulation for the game thread
     int64_t refresh = 1000000000LL / 60;
 
@@ -208,6 +209,15 @@ bool vk_init(Bridge *b) {
     VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
     sci.window = b->win;
     if (v.CreateAndroidSurfaceKHR(b->inst, &sci, nullptr, &b->vsurf) != VK_SUCCESS) return false;
+    {
+        // a placeholder window (UE starts at 8x8): creating and soon destroying a device for it
+        // races other Vulkan layers' deferred work; wait until the window has its real size
+        VkSurfaceCapabilitiesKHR c0{};
+        v.GetPhysicalDeviceSurfaceCapabilitiesKHR(b->phys, b->vsurf, &c0);
+        b->tiny = c0.currentExtent.width != 0xFFFFFFFFu &&
+                  (c0.currentExtent.width < 64 || c0.currentExtent.height < 64);
+        if (b->tiny) return false;
+    }
 
     uint32_t nf = 0;
     v.GetPhysicalDeviceQueueFamilyProperties(b->phys, &nf, nullptr);
@@ -525,9 +535,22 @@ void vk_teardown(Bridge *b) {
 void bridge_main(Bridge *b) {
     prctl(PR_SET_NAME, "kfg-glbridge");
     b->ok = vk_init(b);
-    if (!b->ok) LOGW("gl: bridge unavailable, frames are dropped until the surface is recreated");
+    if (!b->ok && b->tiny) LOGI("gl: window is a placeholder, bridge waits for its real size");
+    else if (!b->ok) LOGW("gl: bridge unavailable, frames are dropped until the surface is recreated");
+    int64_t retry_t = 0;
     while (!b->stop) {
         bool latest = false;
+        if (!b->ok && b->tiny && !b->yielded && !b->yield) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+            if (now - retry_t > 250000000LL) {
+                retry_t = now;
+                vk_teardown(b);  // surface + instance of the failed attempt
+                b->ok = vk_init(b);
+                if (b->ok) LOGI("gl: window reached its real size, bridge up");
+            }
+        }
         {
             std::unique_lock<std::mutex> lk(b->mu);
             b->cv.wait_for(lk, std::chrono::milliseconds(20),
