@@ -233,6 +233,7 @@ struct FgSwapchain {
     Buf sunGrid;   // HUD likelihood at the CPU sun-search grid
     Img hudImg;
     Img depImg;
+    Img rfHi[S];               // reflections traced in 3D: hit uv, weight, roughness (same size as shImg)
     Img shImg[S];              // fine 3D shading (game depth), swapchain orientation, half its size
     Img gdHi[S];               // the game's depth at half its resolution (3D shadows, AO)
     uint32_t ghw = 0, ghh = 0;  // depth tensor as a texture (hardware bilinear for the lighting pass)  // persistent HUD/UI likelihood (lighting only on the 3D scene)
@@ -498,7 +499,7 @@ bool make_warp(FgSwapchain *s, VkShaderModule vs, VkShaderModule fs) {
     rci.dependencyCount = 1;
     rci.pDependencies = &dep;
     if (f.CreateRenderPass(s->dev, &rci, nullptr, &s->rp) != VK_SUCCESS) return false;
-    if (!make_layout(s, s->pWarp, "cccccbccccccc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
+    if (!make_layout(s, s->pWarp, "cccccbccccccccc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
 
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -853,7 +854,7 @@ bool setup(FgSwapchain *s) {
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->dummyFlow), C(s->dummyMask),
                        SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->dummyMask), C(s->dummyMask), C(s->dummyFlow),
-                       C(s->dummyFlow), C(s->dummyMask), C(s->dummyMask)});
+                       C(s->dummyFlow), C(s->dummyMask), C(s->dummyMask), C(s->dummyFlow), C(s->dummyFlow)});
         }
     }
 
@@ -1014,7 +1015,8 @@ bool setup_npu(FgSwapchain *s) {
                        SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->light ? s->aoImg[a] : s->dummyMask),
                        C(s->light ? s->aoImg[b] : s->dummyMask), C(s->light ? s->rfImg[a] : s->dummyFlow),
                        C(s->light ? s->rfImg[b] : s->dummyFlow), C(s->light ? s->shImg[a] : s->dummyMask),
-                       C(s->light ? s->shImg[b] : s->dummyMask)});
+                       C(s->light ? s->shImg[b] : s->dummyMask), C(s->light ? s->rfHi[a] : s->dummyFlow),
+                       C(s->light ? s->rfHi[b] : s->dummyFlow)});
         }
     }
     for (int p = 0; p < 2; p++) {
@@ -1361,7 +1363,7 @@ bool setup_light(FgSwapchain *s) {
     }
     if (!make_compute(s, s->pGd, s->lmod[2], "cbs", sizeof(PcGd)) ||
         !make_compute(s, s->pDpack, s->lmod[0], "cb", sizeof(PcDpack)) ||
-        !make_compute(s, s->pAo, s->lmod[1], "bsbbssssbsccss", sizeof(PcAo)))
+        !make_compute(s, s->pAo, s->lmod[1], "bsbbssssbsccssss", sizeof(PcAo)))
         return false;
     const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (int i = 0; i < S; i++) {
@@ -1370,7 +1372,8 @@ bool setup_light(FgSwapchain *s) {
             !make_img(s, s->aoImg[i], s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su) ||
             !make_img(s, s->rfImg[i], s->aow, s->aoh, VK_FORMAT_R16G16B16A16_SFLOAT, su) ||
             !make_img(s, s->gdHi[i], s->ghw, s->ghh, VK_FORMAT_R32_SFLOAT, su) ||
-            !make_img(s, s->shImg[i], s->ext.width / 2, s->ext.height / 2, VK_FORMAT_R8G8B8A8_UNORM, su))
+            !make_img(s, s->shImg[i], s->ext.width / 2, s->ext.height / 2, VK_FORMAT_R8G8B8A8_UNORM, su) ||
+            !make_img(s, s->rfHi[i], s->ext.width / 2, s->ext.height / 2, VK_FORMAT_R16G16B16A16_SFLOAT, su))
             return false;
         s->sDpack[i] = alloc_set(s, s->pDpack);
         s->sGd[i] = alloc_set(s, s->pGd);
@@ -1386,17 +1389,19 @@ bool setup_light(FgSwapchain *s) {
         s->sAo[i] = alloc_set(s, s->pAo);
         write_set(s, s->sAo[i], {SB(s->dout[i]), SI(s->aoImg[i]), SB(s->dpk[i]), SB(s->dpk[pv]), SI(s->hudImg),
                                  SI(s->aoImg[pv]), SI(s->rfImg[i]), SI(s->rfImg[pv]), SB(s->sunGrid),
-                                 SI(s->depImg), C(s->depImg), C(s->gdHi[i]), SI(s->shImg[i]), SI(s->shImg[pv])});
+                                 SI(s->depImg), C(s->depImg), C(s->gdHi[i]), SI(s->shImg[i]), SI(s->shImg[pv]),
+                                 SI(s->rfImg[i]), SI(s->rfHi[i])});
     }
     VkCommandBuffer cb;
     int k = sub_begin(s, &cb);
-    for (int i = 0; i <= 4 * S + 1; i++) {
+    for (int i = 0; i <= 5 * S + 1; i++) {
         VkImage im = i < S ? s->aoImg[i].img : i < 2 * S ? s->rfImg[i - S].img : i == 2 * S ? s->hudImg.img
-                   : i == 2 * S + 1 ? s->depImg.img : i < 3 * S + 2 ? s->gdHi[i - 2 * S - 2].img : s->shImg[i - 3 * S - 2].img;
+                   : i == 2 * S + 1 ? s->depImg.img : i < 3 * S + 2 ? s->gdHi[i - 2 * S - 2].img
+                   : i < 4 * S + 2 ? s->shImg[i - 3 * S - 2].img : s->rfHi[i - 4 * S - 2].img;
         img_barrier(s, cb, im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkClearColorValue cv{};  // no lighting, no HUD known yet
-        if (i < S || i >= 3 * S + 2) cv.float32[0] = cv.float32[1] = cv.float32[2] = cv.float32[3] = i < S ? 0.0f : 1.0f;
+        if (i < S || (i >= 3 * S + 2 && i < 4 * S + 2)) cv.float32[0] = cv.float32[1] = cv.float32[2] = cv.float32[3] = i < S ? 0.0f : 1.0f;
         if (i < S) cv.float32[3] = 1.0f;
         VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         s->f->CmdClearColorImage(cb, im, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rr);
@@ -1414,7 +1419,7 @@ bool setup_light(FgSwapchain *s) {
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->tw ? s->npuFlow[p] : s->dummyFlow),
                        C(s->tw ? s->npuMask[p] : s->dummyMask), SB(s->stats), C(s->hist[(b + S - 2) % S]),
                        C(s->aoImg[a]), C(s->aoImg[b]), C(s->rfImg[a]), C(s->rfImg[b]), C(s->shImg[a]),
-                       C(s->shImg[b])});
+                       C(s->shImg[b]), C(s->rfHi[a]), C(s->rfHi[b])});
     }
     s->light_thread = std::thread(light_worker, s);
     LOGI("fg: neural lighting on (depth %dx%d -> %dx%d, AO %ux%u)", s->ltw, s->lth, s->ldw, s->ldh, s->aow, s->aoh);
@@ -1532,11 +1537,11 @@ void light_service(FgSwapchain *s) {
         s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.pipe);
         s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.layout, 0, 1, &s->sAo[i], 0, nullptr);
         // HUD learning, its dilation, then the lighting (each pass sees the previous one's writes)
-        for (int m : {3, 0, 2, 1, 4}) {
+        for (int m : {3, 0, 2, 1, 4, 5}) {
             pc.mode = m;
             s->f->CmdPushConstants(cb, s->pAo.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             if (m == 3) s->f->CmdDispatch(cb, groups((uint32_t)s->ldw, 16), groups((uint32_t)s->ldh, 8), 1);
-            else if (m == 4) s->f->CmdDispatch(cb, groups(s->ext.width / 2, 16), groups(s->ext.height / 2, 8), 1);
+            else if (m >= 4) s->f->CmdDispatch(cb, groups(s->ext.width / 2, 16), groups(s->ext.height / 2, 8), 1);
             else s->f->CmdDispatch(cb, groups(s->aow, 16), groups(s->aoh, 8), 1);
             barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
@@ -2708,7 +2713,7 @@ void fg_swapchain_destroy(FgSwapchain *s) {
         if (i == 0) {
             free_img(s, s->hudImg);
             free_img(s, s->depImg);
-            for (int i = 0; i < S; i++) { free_img(s, s->gdHi[i]); free_img(s, s->shImg[i]); }
+            for (int i = 0; i < S; i++) { free_img(s, s->gdHi[i]); free_img(s, s->shImg[i]); free_img(s, s->rfHi[i]); }
             free_buf(s, s->sunGrid);
         }
     }

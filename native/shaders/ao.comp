@@ -25,7 +25,9 @@ layout(binding = 8, std430) buffer G { uint h[]; } grid;
 layout(binding = 9, r32f) uniform writeonly image2D DepW;  // depth as a texture (mode 3), tensor orientation
 layout(binding = 11) uniform sampler2D GdHi;
 layout(binding = 12, rgba8) uniform writeonly image2D Sh;      // fine 3D shading: r = multiplier
-layout(binding = 13, rgba8) uniform readonly image2D PrevSh;  // the game's own depth, fine (raw inverse depth)
+layout(binding = 13, rgba8) uniform readonly image2D PrevSh;
+layout(binding = 14, rgba16f) uniform readonly image2D RfIn;   // this frame's material (mode 1 output)
+layout(binding = 15, rgba16f) uniform writeonly image2D RfHi;  // traced reflection: hit uv (swapchain), weight, roughness  // the game's own depth, fine (raw inverse depth)
 layout(binding = 10) uniform sampler2D DepT;               // the same, bilinear-filtered by the hardware  // [0,960): HUD at the sun-search grid (float bits); [960]: rain streak count
 layout(push_constant) uniform P {
     int aw, ah;      // output image size (game orientation)
@@ -112,6 +114,91 @@ float dep_edge(vec2 tuv) {
         ws += w;
     }
     return acc / ws;
+}
+
+
+// ---- reflections traced in 3D (game depth): the view ray is mirrored about the real surface
+// normal and marched through the depth until it passes behind the scene. Only what is really
+// visible in the mirror at this angle is reflected; floors reflect, walls only when they are
+// mirror-like (glass, polished stone), and where the game already draws a reflection nothing is
+// added. Returns (hit uv in the swapchain, weight, roughness).
+vec4 refl3d(vec2 tuv, vec2 suv) {
+    const float ty = 0.577;
+    float tx = ty * float(pc.tw) / float(pc.th);
+    vec2 hsz = vec2(pc.hw, pc.hh);
+    vec2 cuv = (floor(tuv * hsz) + 0.5) / hsz;
+    float inv0 = hinv(ivec2(tuv * hsz));
+    if (inv0 <= 1e-5) return vec4(0.0);
+    vec4 mat = imageLoad(RfIn, to_img(tuv));  // strength, smoothness, -, roughness
+    if (mat.x < 0.003) return vec4(0.0);
+    float z0 = 1.0 / inv0;
+    vec3 P = vpos(cuv, z0, tx, ty);
+    vec2 e1 = vec2(2.0 / hsz.x, 0.0), e2 = vec2(0.0, 2.0 / hsz.y);
+    vec3 Ax = vpos(cuv + e1, zat(cuv + e1), tx, ty) - P, Bx = P - vpos(cuv - e1, zat(cuv - e1), tx, ty);
+    vec3 Ay = vpos(cuv + e2, zat(cuv + e2), tx, ty) - P, By = P - vpos(cuv - e2, zat(cuv - e2), tx, ty);
+    vec3 dx = abs(Ax.z) < abs(Bx.z) ? Ax : Bx, dy = abs(Ay.z) < abs(By.z) ? Ay : By;
+    if (max(abs(dx.z), abs(dy.z)) > 0.05 * z0) return vec4(0.0);  // an outline: no stable normal
+    vec3 N = normalize(cross(dy, dx));
+    if (dot(N, P) > 0.0) N = -N;
+    // floors (facing up) reflect; walls only when mirror-like, and then faintly
+    float floor_ = smoothstep(0.7, 0.9, N.y);
+    float smooth_ = mat.y, rough = mat.w;
+    float wall = 0.25 * (1.0 - rough) * smoothstep(0.6, 0.9, smooth_) * (1.0 - floor_);
+    float where = max(floor_, wall);
+    if (where < 0.01) return vec4(0.0);
+    vec3 V = normalize(P);
+    vec3 R = reflect(V, N);
+    float S = 1.0 / max(pc.med, 1e-5);
+    vec3 O = P + N * (0.004 * z0);
+    float hit = 0.0, prevt = 0.0;
+    vec2 huv = vec2(0.0);
+    for (int i = 1; i <= 26; i++) {
+        float t = S * 0.0025 * pow(float(i), 1.9) + z0 * 0.004;
+        vec3 Q = O + R * t;
+        if (Q.z <= 1e-4) break;
+        vec2 qu = vec2(Q.x / Q.z / tx * 0.5 + 0.5, 0.5 - Q.y / Q.z / ty * 0.5);
+        if (any(lessThan(qu, vec2(0.0))) || any(greaterThan(qu, vec2(1.0)))) break;
+        float invs = hinv(ivec2(qu * hsz));
+        float zs = invs > 1e-6 ? 1.0 / invs : 1e9;
+        if (zs < Q.z) {  // passed behind the scene: hit if not too far behind (not a thin edge)
+            float thick = 0.06 * Q.z + (t - prevt);
+            if (Q.z - zs < thick) {
+                // bisect between the last point in front and this one
+                float a = prevt, b = t;
+                for (int k = 0; k < 5; k++) {
+                    float mt = 0.5 * (a + b);
+                    vec3 M = O + R * mt;
+                    vec2 mu = vec2(M.x / M.z / tx * 0.5 + 0.5, 0.5 - M.y / M.z / ty * 0.5);
+                    float mi = hinv(ivec2(mu * hsz));
+                    if (mi > 1e-6 && 1.0 / mi < M.z) b = mt; else a = mt;
+                }
+                vec3 H = O + R * b;
+                qu = vec2(H.x / H.z / tx * 0.5 + 0.5, 0.5 - H.y / H.z / ty * 0.5);
+                huv = qu;
+                hit = 1.0;
+            }
+            break;
+        }
+        prevt = t;
+    }
+    if (hit < 0.5) {
+        // left the picture or went to the sky: the sky reflects (from the top edge) if the ray
+        // rises; otherwise no data
+        return vec4(0.0);
+    }
+    // fade toward the picture's edges (no data beyond them) and on HUD
+    vec2 ed = min(huv, 1.0 - huv);
+    hit *= smoothstep(0.0, 0.08, min(ed.x, ed.y)) * (1.0 - hud_at(huv));
+    // fresnel (Schlick): grazing views reflect much more
+    float c = clamp(dot(-V, N), 0.0, 1.0);
+    float fres = 0.04 + 0.96 * pow(1.0 - c, 5.0);
+    fres = mix(0.25, 1.0, fres);
+    // the game already reflects here: the floor looks like what is mirrored -> never a second copy
+    vec3 here = col(tuv), there = col(huv);
+    float same = (1.0 - smoothstep(0.03, 0.15, dot(abs(here - there), vec3(0.333)))) * smooth_;
+    float w = min(mat.x * where * fres * hit * (1.0 - same), 0.9);
+    vec2 hs = pc.transpose != 0 ? huv.yx : huv;
+    return vec4(hs, w, rough);
 }
 
 // ---- the game's own depth: AO + cast shadows in real 3D, at the fine depth's resolution (its own
@@ -215,6 +302,16 @@ float shade3d(vec2 tuv, float rot, float jit) {
 
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.mode == 5) {  // fine 3D reflections (game depth), its own dispatch (register pressure)
+        ivec2 ss = imageSize(Sh);
+        if (g.x >= ss.x || g.y >= ss.y) return;
+        vec2 uv = (vec2(g) + 0.5) / vec2(ss);
+        vec2 tuv = pc.transpose != 0 ? uv.yx : uv;
+        vec4 rf = (pc.refl > 0.0 && pc.game != 0) ? refl3d(tuv, uv) : vec4(0.0);
+        if (pc.debug >= 2 && pc.debug != 5) rf.z = 0.0;
+        imageStore(RfHi, g, rf);
+        return;
+    }
     if (pc.mode == 4) {  // fine 3D shading (game depth): swapchain orientation, the fine depth's size
         ivec2 ss = imageSize(Sh);
         if (g.x >= ss.x || g.y >= ss.y) return;
@@ -412,7 +509,10 @@ void main() {
     //   mirror-like: almost no fine texture, or the game already draws a reflection there
     //          (the floor resembles the mirrored scene), or water-coloured and smooth
     float keep = 1.0, rw = 0.0, line = 0.0, refl_rough = 0.0;
-    if (pc.refl > 0.0 && ui < 0.5 && tuv.y > 0.35) {
+    // with the game's depth the reflection is traced in 3D (mode 4); this pass then only
+    // classifies the surface material: R = (strength, smoothness, 2 = material only, roughness)
+    bool gm = pc.game != 0;
+    if (pc.refl > 0.0 && ui < 0.5 && (gm || tuv.y > 0.35)) {
         float e = 2.0 / tsz.y;
         float gy = dep(tuv + vec2(0.0, e)) - dep(tuv - vec2(0.0, e));  // ground: nearer below
         float gx = dep(tuv + vec2(e / asp, 0.0)) - dep(tuv - vec2(e / asp, 0.0));
@@ -423,6 +523,7 @@ void main() {
         float gd = dep(tuv + vec2(0.0, h4 + e)) - dep(tuv + vec2(0.0, h4 - e));
         float plane = 1.0 - smoothstep(0.25, 0.6, (abs(gl - gy) + abs(gr - gy) + abs(gd - gy)) / max(3.0 * gy, 1e-4));
         float ground = smoothstep(0.03, 0.12, gy) * (1.0 - smoothstep(0.25, 0.7, abs(gx) / max(gy, 1e-4))) * plane;
+        if (gm) ground = 1.0;  // decided by the real normal in the 3D pass
         if (ground > 0.01) {
             // fine texture: colour variation over 3x3 tensor pixels
             vec3 m = vec3(0.0), m2 = vec3(0.0);
@@ -441,7 +542,7 @@ void main() {
             float tol = max(0.08, 2.0 * per);
             float hit = 0.0, qy = 0.0;
             float lo = tuv.y;
-            for (int i = 1; i < 72; i++) {
+            for (int i = 1; i < (gm ? 0 : 72); i++) {
                 float y = tuv.y - stepv * float(i);
                 if (y < 0.0) break;
                 if (dep(vec2(tuv.x, y)) > d0 - per * float(i) + tol) {
@@ -470,13 +571,14 @@ void main() {
             float sat = max(m.r, max(m.g, m.b)) - min(m.r, min(m.g, m.b));
             float veg = smoothstep(0.03, 0.08, m.g - max(m.r, m.b) * 0.9) * smoothstep(0.004, 0.02, var);  // foliage
             float none = max(veg, smoothstep(0.05, 0.12, var) * smoothstep(0.08, 0.2, sat));
+            float water = smoothstep(0.02, 0.08, max(m.b, m.g) - m.r) * smoothstep(0.012, 0.002, var);
+            float glossy = 1.0 - smoothstep(0.0008, 0.004, var);  // polished: no texture at all
+            if (gm) mirror = clamp(max(water, glossy), 0.0, 1.0);
             if (hit > 0.0) {
                 float ry = 2.0 * qy - tuv.y;
                 // the game already reflects here: the floor looks like the mirrored scene
                 vec3 mc = col(vec2(tuv.x, ry));
                 float same = 1.0 - smoothstep(0.03, 0.15, dot(abs(mc - m), vec3(0.333)));
-                float water = smoothstep(0.02, 0.08, max(m.b, m.g) - m.r) * smoothstep(0.012, 0.002, var);
-                float glossy = 1.0 - smoothstep(0.0008, 0.004, var);  // polished: no texture at all
                 mirror = clamp(max(water, glossy), 0.0, 1.0);
                 game_refl = same * smooth_;  // the game reflects here already: never a second copy
                 // only what is really visible in the mirror: the reflection of the object standing
@@ -498,12 +600,16 @@ void main() {
             rw = min(pc.refl * base * ground * hit * valid * fres, 0.9);
             line = qy;
             refl_rough = rough;
+            if (gm) {  // material only: the 3D pass adds geometry, fresnel and the game's own reflections
+                rw = min(pc.refl * max(img, hl) * (1.0 - none), 0.9);
+                line = smooth_;
+            }
             // a highlight-only reflection adds light but must not darken the floor
-            keep = 1.0 - rw * (1.0 - rough);
+            keep = gm ? 1.0 : 1.0 - rw * (1.0 - rough);  // game depth: the warp darkens by the traced weight
         }
     }
     vec4 L = vec4(clamp(add, 0.0, 1.0), ao * keep);
-    vec4 R = vec4(rw, line, pc.transpose != 0 ? 1.0 : 0.0, refl_rough);
+    vec4 R = vec4(rw, line, gm ? 2.0 : pc.transpose != 0 ? 1.0 : 0.0, refl_rough);
 
     // ---- temporal stability: where the picture did not change, the per-frame depth estimate's
     // jitter must not make shadows and reflections swim (moving content takes the new value)
