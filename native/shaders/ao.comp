@@ -21,7 +21,7 @@ layout(binding = 4, rgba8) uniform image2D Hud;                      // r: learn
 layout(binding = 5, rgba8) uniform readonly image2D PrevL;          // the previous frame's lighting
 layout(binding = 6, rgba16f) uniform writeonly image2D Rf;
 layout(binding = 7, rgba16f) uniform readonly image2D PrevR;
-layout(binding = 8, std430) writeonly buffer G { float h[]; } grid;  // HUD at the sun-search grid (CPU)
+layout(binding = 8, std430) buffer G { uint h[]; } grid;  // [0,960): HUD at the sun-search grid (float bits); [960]: rain streak count
 layout(push_constant) uniform P {
     int aw, ah;      // output image size (game orientation)
     int transpose;
@@ -34,6 +34,7 @@ layout(push_constant) uniform P {
     float sunx, suny, suns;   // light source (tensor uv) and its strength 0..1
     float moving;    // 1: the camera/scene moves this frame (HUD learning), 0: hold
     int prevok;      // the previous frame's colours and lighting are bound
+    float wet;       // 0..1: rain detected (CPU, from the streak count) -> wet, more reflective ground
 } pc;
 
 float texel(ivec2 q) {
@@ -122,9 +123,17 @@ void main() {
             vec3 cx = raw(tq + ivec2(1, 0), false), cy = raw(tq + ivec2(0, 1), false);
             vec3 ex = abs(cx - c0), ey = abs(cy - c0);
             float edge = max(max(ex.r, max(ex.g, ex.b)), max(ey.r, max(ey.g, ey.b)));
+            vec3 px = raw(tq + ivec2(1, 0), true), py = raw(tq + ivec2(0, 1), true), p0 = raw(tq, true);
+            vec3 qx = abs(px - p0), qy = abs(py - p0);
+            float pedge = max(max(qx.r, max(qx.g, qx.b)), max(qy.r, max(qy.g, qy.b)));
+            // semi-transparent controls (joystick rings, buttons): the background shows through,
+            // so the colour changes -- but the outline stays put with the same strength
+            bool outline = edge > 0.05 && pedge > 0.05 && abs(edge - pedge) < 0.25 * max(edge, pedge) &&
+                           dot(sign(cx - c0), sign(px - p0)) > 1.5 && dot(sign(cy - c0), sign(py - p0)) > 1.5;
             if (change < 0.012 && edge > 0.03) h = min(1.0, h + 0.15);
+            else if (outline) h = min(1.0, h + 0.08);
             else if (change < 0.008 && hv.g > 0.5) h = min(1.0, h + 0.05);
-            else if (change > 0.05) h = max(0.0, h - 0.34);
+            else if (change > 0.05) h = max(0.0, h - 0.2);
         }
         imageStore(Hud, g, vec4(h, hv.g, 0.0, 1.0));
         return;
@@ -140,7 +149,19 @@ void main() {
     }
 
     // sun search grid for the CPU: where the HUD is, nothing is a light source
-    if (g.x < 48 && g.y < 20) grid.h[g.y * 48 + g.x] = hud_at((vec2(g) + 0.5) / vec2(48.0, 20.0));
+    if (g.x < 48 && g.y < 20) grid.h[g.y * 48 + g.x] = floatBitsToUint(hud_at((vec2(g) + 0.5) / vec2(48.0, 20.0)));
+
+    // ---- rain: thin bright streaks that are new this frame (brighter than the same place in the
+    // previous frame and than both horizontal neighbours, continuous vertically). The CPU turns
+    // the count into a slowly rising / slowly drying wetness.
+    if (pc.prevok != 0 && hud_at(tuv) < 0.5) {
+        float L0 = lum(c0), Lp = lum(raw(tq, true));
+        float Ll = lum(raw(tq - ivec2(1, 0), false)), Lr = lum(raw(tq + ivec2(1, 0), false));
+        float Lu = lum(raw(tq - ivec2(0, 1), false)), Ld = lum(raw(tq + ivec2(0, 1), false));
+        bool thin = L0 - max(Ll, Lr) > 0.03;
+        bool vert = abs(Lu - L0) < 0.03 || abs(Ld - L0) < 0.03;
+        if (thin && vert && L0 - Lp > 0.03) atomicAdd(grid.h[960], 1u);
+    }
 
     vec2 tsz = vec2(pc.dw, pc.dh);
     float asp = tsz.x / tsz.y;
@@ -212,7 +233,7 @@ void main() {
     //          (a plane seen from above), not a wall or a slope seen side-on
     //   mirror-like: almost no fine texture, or the game already draws a reflection there
     //          (the floor resembles the mirrored scene), or water-coloured and smooth
-    float keep = 1.0, rw = 0.0, line = 0.0;
+    float keep = 1.0, rw = 0.0, line = 0.0, refl_rough = 0.0;
     if (pc.refl > 0.0 && ui < 0.5 && tuv.y > 0.35) {
         float e = 2.0 / tsz.y;
         float gy = dep(tuv + vec2(0.0, e)) - dep(tuv - vec2(0.0, e));  // ground: nearer below
@@ -262,26 +283,49 @@ void main() {
                 }
                 lo = y;
             }
-            float mirror = 0.0;
+            // ---- surface type: decides whether and how the floor reflects
+            //   mirror  (water, liquid, polished, already reflective): sharp image
+            //   glossy  (smooth tiles, wood): softer image
+            //   rough   (concrete, asphalt, stone): no image -- only bright lights, streaked
+            //   none    (grass, soil, cloth: textured and saturated)
+            float mirror = 0.0, valid = 0.0, game_refl = 0.0;
+            float sat = max(m.r, max(m.g, m.b)) - min(m.r, min(m.g, m.b));
+            float veg = smoothstep(0.03, 0.08, m.g - max(m.r, m.b) * 0.9) * smoothstep(0.004, 0.02, var);  // foliage
+            float none = max(veg, smoothstep(0.05, 0.12, var) * smoothstep(0.08, 0.2, sat));
             if (hit > 0.0) {
                 float ry = 2.0 * qy - tuv.y;
                 // the game already reflects here: the floor looks like the mirrored scene
                 vec3 mc = col(vec2(tuv.x, ry));
                 float same = 1.0 - smoothstep(0.03, 0.15, dot(abs(mc - m), vec3(0.333)));
-                // water / liquid: smooth and blue-green (more blue/green than red)
                 float water = smoothstep(0.02, 0.08, max(m.b, m.g) - m.r) * smoothstep(0.012, 0.002, var);
                 float glossy = 1.0 - smoothstep(0.0008, 0.004, var);  // polished: no texture at all
-                mirror = clamp(max(max(water, glossy), same * smooth_), 0.0, 1.0);
+                mirror = clamp(max(water, glossy), 0.0, 1.0);
+                game_refl = same * smooth_;  // the game reflects here already: never a second copy
+                // only what is really visible in the mirror: the reflection of the object standing
+                // on this contact line ends where the object ends (its top). Above it the mirrored
+                // sample would be the background far behind, which reflects at its own, farther
+                // contact line -- not here (no reflection "above the head").
+                float dobj = dep(vec2(tuv.x, qy - 2.0 * stepv));
+                float dm = dep(vec2(tuv.x, ry));
+                valid = 1.0 - smoothstep(0.12, 0.35, dobj - dm);
             }
+            // rain: wet ground is smoother and reflects more (puddles become mirrors)
+            float wet = pc.wet * (1.0 - veg);
+            mirror = max(mirror, wet * 0.6 * smoothstep(0.03, 0.005, var));
+            float rough = clamp(smoothstep(0.002, 0.03, var) * (1.0 - mirror) * (1.0 - 0.6 * wet), 0.0, 1.0);
             float fres = 0.3 + 0.7 * smoothstep(0.85, 0.4, tuv.y);  // grazing (far floor) reflects more
-            float base = mix(0.10 * smooth_, 0.75, mirror);         // faint on ordinary floors
-            rw = min(pc.refl * base * ground * hit * fres, 0.9);
+            float img = mix(0.10 * smooth_ + 0.15 * wet, 0.75, mirror);  // faint on ordinary floors
+            float hl = 0.45 * rough;                                     // rough: highlights only
+            float base = max(img, hl) * (1.0 - none) * (1.0 - game_refl);
+            rw = min(pc.refl * base * ground * hit * valid * fres, 0.9);
             line = qy;
-            keep = 1.0 - rw;
+            refl_rough = rough;
+            // a highlight-only reflection adds light but must not darken the floor
+            keep = 1.0 - rw * (1.0 - rough);
         }
     }
     vec4 L = vec4(clamp(add, 0.0, 1.0), ao * keep);
-    vec4 R = vec4(rw, line, pc.transpose != 0 ? 1.0 : 0.0, 0.0);
+    vec4 R = vec4(rw, line, pc.transpose != 0 ? 1.0 : 0.0, refl_rough);
 
     // ---- temporal stability: where the picture did not change, the per-frame depth estimate's
     // jitter must not make shadows and reflections swim (moving content takes the new value)
@@ -291,6 +335,7 @@ void main() {
         vec4 pr = imageLoad(PrevR, g);
         if (pr.x > 0.01) R.y = rw > 0.01 ? mix(R.y, pr.y, still) : pr.y;
         R.x = mix(R.x, pr.x, still);
+        R.w = mix(R.w, pr.w, still);
     }
     imageStore(Ao, g, mix(L, vec4(0.0, 0.0, 0.0, 1.0), ui));
     imageStore(Rf, g, vec4(R.x * (1.0 - ui), R.yzw));

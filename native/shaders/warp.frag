@@ -269,7 +269,7 @@ vec4 lit_up(mediump sampler2D Lt, sampler2D Rt, mediump sampler2D Col, vec2 pos)
     ivec2 i0 = ivec2(floor(x));
     vec2 f = x - vec2(i0);
     vec4 acc = vec4(0.0);
-    float wsum = 0.0, rx = 0.0, ry = 0.0, rws = 0.0, rz = 0.0;
+    float wsum = 0.0, rx = 0.0, ry = 0.0, rws = 0.0, rz = 0.0, rr = 0.0;
     for (int k = 0; k < 4; k++) {
         ivec2 o = ivec2(k & 1, k >> 1);
         ivec2 q = clamp(i0 + o, ivec2(0), ivec2(ls) - 1);
@@ -282,23 +282,46 @@ vec4 lit_up(mediump sampler2D Lt, sampler2D Rt, mediump sampler2D Col, vec2 pos)
         vec4 r = texelFetch(Rt, q, 0);
         rx += r.x * w;
         ry += r.y * r.x * w;
+        rr += r.w * r.x * w;
         rws += r.x * w;
         rz = r.z;
         wsum += w;
     }
-    g_rf = vec4(rx / wsum, rws > 1e-5 ? ry / rws : 0.0, rz, 0.0);
+    g_rf = vec4(rx / wsum, rws > 1e-5 ? ry / rws : 0.0, rz, rws > 1e-5 ? rr / rws : 0.0);
     return acc / wsum;
 }
 
 // reflection colour: the full-resolution frame mirrored about the contact line (sharp)
+float lum3(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// reflection colour: the full-resolution frame mirrored about the contact line.
+//   bumps: the floor texture's own relief (its brightness gradient) bends the mirrored ray, so
+//          tiles, ripples and grooves distort the reflection like real uneven surfaces
+//   rough (g_rf.w): blurred and stretched along the mirror axis (like real glossy floors) and
+//          only bright lights survive -- concrete or asphalt shows lamp streaks, not an image
 vec3 refl_col(mediump sampler2D Col, vec2 pos) {
     vec2 guv = pos * pc.inv_size;
+    bool ax = g_rf.z > 0.5;  // tensor y is game x
+    vec2 along = ax ? vec2(pc.inv_size.x, 0.0) : vec2(0.0, pc.inv_size.y);
+    vec2 across = ax ? vec2(0.0, pc.inv_size.y) : vec2(pc.inv_size.x, 0.0);
+    float rough = g_rf.w;
     vec2 m = guv;
-    if (g_rf.z > 0.5) m.x = 2.0 * g_rf.y - guv.x;  // tensor y is game x
+    if (ax) m.x = 2.0 * g_rf.y - guv.x;
     else m.y = 2.0 * g_rf.y - guv.y;
-    vec2 px = g_rf.z > 0.5 ? vec2(0.0, pc.inv_size.y) : vec2(pc.inv_size.x, 0.0);  // slight roughness across
-    vec3 c = (texture(Col, m).rgb * 2.0 + texture(Col, m + px).rgb + texture(Col, m - px).rgb) * 0.25;
-    return (pc.flags & 256) != 0 ? c : srgb_to_linear(c);
+    // relief of the floor texture at this pixel (two-pixel central differences)
+    float gA = lum3(texture(Col, guv + 2.0 * across).rgb) - lum3(texture(Col, guv - 2.0 * across).rgb);
+    float gL = lum3(texture(Col, guv + 2.0 * along).rgb) - lum3(texture(Col, guv - 2.0 * along).rgb);
+    float bump = mix(14.0, 30.0, rough);
+    m += (across * gA + along * gL) * bump;
+    vec3 c = vec3(0.0);
+    float spread = 2.0 + rough * 48.0;  // px along the mirror axis
+    for (int i = -2; i <= 2; i++) {
+        vec2 o = along * (float(i) * 0.5 * spread) + across * (float(i & 1) - 0.5) * (1.0 + rough * 6.0);
+        c += texture(Col, m + o).rgb;
+    }
+    c *= 0.2;
+    vec3 lin = (pc.flags & 256) != 0 ? c : srgb_to_linear(c);
+    return mix(lin, max(lin - vec3(0.35), 0.0) * 2.5, rough);  // rough: highlights only
 }
 
 // 4096: lighting; it moves with the same vectors as the colours, so a generated frame's

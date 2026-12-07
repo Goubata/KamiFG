@@ -63,6 +63,10 @@ ORIG(QueueSubmit)
 ORIG(QueueSubmit2)
 ORIG(QueueWaitIdle)
 ORIG(QueueBindSparse)
+ORIG(CreateImage)
+ORIG(CreateRenderPass)
+ORIG(CreateRenderPass2)
+ORIG(CmdBeginRendering)
 #undef ORIG
 
 template <class M, class K> auto find_in(M &m, const K &k) -> decltype(m.begin()->second) {
@@ -581,6 +585,59 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_QueueBindSparse(VkQueue q, uint32_t n, const V
     });
 }
 
+// ---- game depth survey (diagnostics only, nothing is changed): how the game's depth buffers are
+// made and stored, to decide whether its real 3D depth can be read for the lighting effects
+bool is_depth(VkFormat f) {
+    return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D32_SFLOAT ||
+           f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+std::atomic<int> g_survey{0};
+bool survey_line() { return g_survey.fetch_add(1) < 60; }
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a,
+                                              VkImage *out) {
+    VkResult r = o_CreateImage(d, ci, a, out);
+    if (r == VK_SUCCESS && ci && is_depth(ci->format) && ci->extent.width >= 512 && survey_line())
+        LOGI("depth survey: image %ux%u fmt=%d usage=0x%x flags=0x%x samples=%d mips=%u layers=%u -> %p", ci->extent.width,
+             ci->extent.height, ci->format, ci->usage, ci->flags, ci->samples, ci->mipLevels, ci->arrayLayers, (void *)*out);
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci,
+                                                   const VkAllocationCallbacks *a, VkRenderPass *out) {
+    VkResult r = o_CreateRenderPass(d, ci, a, out);
+    if (r == VK_SUCCESS && ci)
+        for (uint32_t i = 0; i < ci->attachmentCount; i++) {
+            const VkAttachmentDescription &at = ci->pAttachments[i];
+            if (is_depth(at.format) && survey_line())
+                LOGI("depth survey: renderpass %p att %u fmt=%d load=%d store=%d final=%d samples=%d subpasses=%u", (void *)*out, i,
+                     at.format, at.loadOp, at.storeOp, at.finalLayout, at.samples, ci->subpassCount);
+        }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hk_CreateRenderPass2(VkDevice d, const VkRenderPassCreateInfo2 *ci,
+                                                    const VkAllocationCallbacks *a, VkRenderPass *out) {
+    VkResult r = o_CreateRenderPass2(d, ci, a, out);
+    if (r == VK_SUCCESS && ci)
+        for (uint32_t i = 0; i < ci->attachmentCount; i++) {
+            const VkAttachmentDescription2 &at = ci->pAttachments[i];
+            if (is_depth(at.format) && survey_line())
+                LOGI("depth survey: renderpass2 %p att %u fmt=%d load=%d store=%d final=%d samples=%d subpasses=%u", (void *)*out, i,
+                     at.format, at.loadOp, at.storeOp, at.finalLayout, at.samples, ci->subpassCount);
+        }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL hk_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    static std::atomic<int> n{0};
+    if (ri && ri->pDepthAttachment && ri->pDepthAttachment->imageView && n.fetch_add(1) < 12 && survey_line())
+        LOGI("depth survey: dynamic rendering %ux%u depth load=%d store=%d layout=%d colors=%u", ri->renderArea.extent.width,
+             ri->renderArea.extent.height, ri->pDepthAttachment->loadOp, ri->pDepthAttachment->storeOp,
+             ri->pDepthAttachment->imageLayout, ri->colorAttachmentCount);
+    o_CmdBeginRendering(cb, ri);
+}
+
 struct Entry {
     const char *name;
     PFN_vkVoidFunction fn;
@@ -594,13 +651,23 @@ const Entry kIntercepts[] = {
     {"vkQueueSubmit2KHR", (PFN_vkVoidFunction)hk_QueueSubmit2},
     {"vkGetDeviceQueue2KHR", (PFN_vkVoidFunction)hk_GetDeviceQueue2},
     {"vkAcquireNextImage2KHX", (PFN_vkVoidFunction)hk_AcquireNextImage2KHR},
+    E(CreateImage), E(CreateRenderPass), E(CreateRenderPass2), E(CmdBeginRendering),
+    {"vkCreateRenderPass2KHR", (PFN_vkVoidFunction)hk_CreateRenderPass2},
+    {"vkCmdBeginRenderingKHR", (PFN_vkVoidFunction)hk_CmdBeginRendering},
 };
 #undef E
 
 PFN_vkVoidFunction intercept(const char *name) {
     if (name[0] != 'v' || name[1] != 'k') return nullptr;
     for (const Entry &e : kIntercepts)
-        if (!strcmp(name, e.name)) return e.fn;
+        if (!strcmp(name, e.name)) {
+            // survey hooks only where the original entry point is known
+            if (e.fn == (PFN_vkVoidFunction)hk_CreateImage && !o_CreateImage) return nullptr;
+            if (e.fn == (PFN_vkVoidFunction)hk_CreateRenderPass && !o_CreateRenderPass) return nullptr;
+            if (e.fn == (PFN_vkVoidFunction)hk_CreateRenderPass2 && !o_CreateRenderPass2) return nullptr;
+            if (e.fn == (PFN_vkVoidFunction)hk_CmdBeginRendering && !o_CmdBeginRendering) return nullptr;
+            return e.fn;
+        }
     return nullptr;
 }
 
@@ -669,6 +736,10 @@ bool kfg_install_vulkan_hooks() {
     H(QueueSubmit2)
     H(QueueWaitIdle)
     H(QueueBindSparse)
+    H(CreateImage)
+    H(CreateRenderPass)
+    H(CreateRenderPass2)
+    H(CmdBeginRendering)
 #undef H
     LOGI("vulkan hooks: %d installed, %d failed", ok, fail);
     return o_GetInstanceProcAddr && o_GetDeviceProcAddr && o_CreateDevice && o_QueuePresentKHR;

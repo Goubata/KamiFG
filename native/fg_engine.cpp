@@ -141,6 +141,7 @@ struct PcAo {
     float radius, strength, bloom, rays, refl, sunx, suny, suns;
     float moving;
     int32_t prevok;
+    float wet;
 };
 
 struct Frame {
@@ -234,6 +235,7 @@ struct FgSwapchain {
     std::atomic<float> light_ms{0};
     float sun[S][3]{};             // per slot: bright distant light source (tensor uv, strength)
     float sun_ema[3]{0.5f, 0.2f, 0.0f};
+    float wet = 0.0f, rain = 0.0f;  // rain detection (streak share) -> ground wetness 0..1
     int ao_flags = 0;              // AO bits for the next render_generated
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkDescriptorSet sLuma[S]{}, sDown[S][MAXL]{}, sMe[S][MAXL]{}, sSmooth[S][MAXL]{}, sPack[S][2]{}, sDec[2]{},
@@ -1112,9 +1114,9 @@ bool setup_light(FgSwapchain *s) {
         write_set(s, s->sDpack[i], {C(s->hist[i]), SB(s->dpk[i])});
     }
     if (!make_img(s, s->hudImg, s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su) ||
-        !make_buf(s, s->sunGrid, 48 * 20 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false))
+        !make_buf(s, s->sunGrid, 48 * 20 * 4 + 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false))
         return false;
-    memset(s->sunGrid.map, 0, 48 * 20 * 4);
+    memset(s->sunGrid.map, 0, 48 * 20 * 4 + 16);
     for (int i = 0; i < S; i++) {
         const int pv = (i + S - 1) % S;
         s->sAo[i] = alloc_set(s, s->pAo);
@@ -1177,6 +1179,29 @@ void light_service(FgSwapchain *s) {
     for (int i = 0; i < S; i++) {
         uint64_t d = s->depth_done[i].load();
         if (!d || d == s->ao_seq[i]) continue;
+        {
+            // rain streaks counted by the previous lighting pass: wet ground rises within about a
+            // second of steady rain and dries slowly (~15 s) after it stops
+            volatile uint32_t *cnt = (volatile uint32_t *)s->sunGrid.map + 960;
+            if (!s->sunGrid.coherent) {
+                VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                r.memory = s->sunGrid.mem;
+                r.size = VK_WHOLE_SIZE;
+                s->f->InvalidateMappedMemoryRanges(s->dev, 1, &r);
+            }
+            const float share = (float)*cnt / (float)std::max<uint32_t>(s->aow * s->aoh, 1);
+            *cnt = 0;
+            s->rain += 0.1f * (share - s->rain);
+            const float x = std::clamp((s->rain - 0.003f) / 0.012f, 0.0f, 1.0f);
+            const float target = x * x * (3.0f - 2.0f * x);
+            s->wet += target > s->wet ? 0.03f * (target - s->wet) : 0.002f * (target - s->wet);
+            if (!s->sunGrid.coherent) {
+                VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                r.memory = s->sunGrid.mem;
+                r.size = VK_WHOLE_SIZE;
+                s->f->FlushMappedMemoryRanges(s->dev, 1, &r);
+            }
+        }
         VkCommandBuffer cb;
         int k = sub_begin(s, &cb);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1193,7 +1218,7 @@ void light_service(FgSwapchain *s) {
                 c.light_rays_on ? c.light_rays / 100.0f : 0.0f, c.light_refl_on ? c.light_refl / 100.0f : 0.0f,
                 s->sun[i][0], s->sun[i][1], s->sun[i][2],
                 s->last_zero > 0.008 ? 1.0f : 0.0f,  // the picture changes: camera / scene moving
-                s->ao_seq[(i + S - 1) % S] + 1 == d ? 1 : 0};
+                s->ao_seq[(i + S - 1) % S] + 1 == d ? 1 : 0, s->wet};
         s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.pipe);
         s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.layout, 0, 1, &s->sAo[i], 0, nullptr);
         // HUD learning, its dilation, then the lighting (each pass sees the previous one's writes)
@@ -1676,7 +1701,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
     int n = snprintf(buf, sizeof(buf),
                      "state=%d\nsrc_fps=%.1f\nout_fps=%.1f\nreal=%u\ngen=%u\ndropped=%u\nstarved=%u\nnpu=%s\n"
                      "npu_ms=%.2f\nnpu_used=%u\nnpu_late=%u\nengine=%d\nmode=%d\nsize=%ux%u\nrefresh=%.1f\n"
-                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\nreleased=%u\nhistory=%zu\npresent_paths=%u/%u/%u/%u/%u\nlight_ms=%.2f\nlight_reuse=%u\nlight_sun=%.2f\n",
+                     "gpu_flow_ms=%.2f\ngpu_gen_ms=%.2f\nthermal=%d\nstatic_skips=%u\nnpu_gated=%u\npair_zero=%.5f\npair_motion=%.3f\nreleased=%u\nhistory=%zu\npresent_paths=%u/%u/%u/%u/%u\nlight_ms=%.2f\nlight_reuse=%u\nlight_sun=%.2f\nlight_rain=%.4f\nlight_wet=%.2f\n",
                      s->st.state.load(), s->st.src_fps.load(), out_fps, real, gen, s->st.dropped.load(),
                      s->st.starved.load(),
                      !s->npu_on                                    ? "off"
@@ -1689,7 +1714,7 @@ void write_stats(FgSwapchain *s, int64_t now) {
                      s->ext.width, s->ext.height, s->refresh ? 1e9 / s->refresh : 0.0,
                      s->st.gpu_flow_ms.load(), s->st.gpu_gen_ms.load(), s->thermal, s->st.static_skips.load(), s->st.npu_gated.load(), s->last_zero, s->last_motion, s->st.released.load(), s->frames.size(), g_kfg_present_paths[0].load(),
                      g_kfg_present_paths[1].load(), g_kfg_present_paths[2].load(), g_kfg_present_paths[3].load(),
-                     g_kfg_present_paths[4].load(), s->light_ms.load(), s->st.light_reuse.load(), s->sun_ema[2]);
+                     g_kfg_present_paths[4].load(), s->light_ms.load(), s->st.light_reuse.load(), s->sun_ema[2], s->rain, s->wet);
     std::string tmp = s->stats_path + ".tmp";
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd >= 0) {
