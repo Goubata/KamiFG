@@ -11,8 +11,8 @@ android {
         applicationId = "io.kamifg.app"
         minSdk = 31
         targetSdk = 36
-        versionCode = 32
-        versionName = "1.6.0"
+        versionCode = 33
+        versionName = "1.6.1"
     }
 
     buildTypes {
