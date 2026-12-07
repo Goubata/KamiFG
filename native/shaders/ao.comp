@@ -254,7 +254,9 @@ void main() {
                     qy = 0.5 * (a + b);
                     float ry = 2.0 * qy - tuv.y;
                     if (ry >= 0.0 && hud_at(vec2(tuv.x, ry)) < 0.5) {
-                        hit = 1.0 - smoothstep(0.15, 0.6, tuv.y - qy);
+                        // fade out as the mirrored point nears the screen edge (no data beyond it):
+                        // the reflection thins away instead of snapping off when the camera turns
+                        hit = (1.0 - smoothstep(0.15, 0.6, tuv.y - qy)) * smoothstep(0.0, 0.12, ry);
                     }
                     break;
                 }
