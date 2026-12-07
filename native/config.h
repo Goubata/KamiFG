@@ -83,7 +83,9 @@ struct FgConfig {
     int32_t light_debug;       // show the lighting only
     int32_t light_bloom;       // bloom %
     int32_t light_rays;        // god rays %
-    int32_t light_bounce;      // light bounced off walls and floors onto nearby surfaces %
+    int32_t light_bounce;
+    int32_t hdr_rec;           // screen recording compensation % (0 = off)
+    int32_t hdr_meta;          // HDR metadata on the window (screen recording brightness)      // light bounced off walls and floors onto nearby surfaces %
     int32_t light_refl;        // screen-space reflections %
     int32_t light_ao_on, light_refl_on, light_bloom_on, light_rays_on;  // per-effect switches
     int32_t accel;             // speed-continuous in-between times (camera acceleration)
@@ -142,6 +144,8 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->light_bloom = 35;
     c->light_rays = 100;
     c->light_bounce = 70;
+    c->hdr_meta = 1;
+    c->hdr_rec = 100;
     c->light_refl = 55;
     c->light_ao_on = c->light_refl_on = c->light_bloom_on = c->light_rays_on = 1;
     c->accel = 0;  // not yet verified on device

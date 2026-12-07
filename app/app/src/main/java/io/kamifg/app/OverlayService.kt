@@ -415,6 +415,7 @@ class OverlayService : Service() {
     }
 
     private var gamePkg: String? = null
+    private var recording = false
 
     private fun poll() {
         var lastPkg: String? = null
@@ -448,6 +449,18 @@ class OverlayService : Service() {
                 val sk = s["static_skips"]?.toLongOrNull() ?: 0
                 stillNow = lastStatic >= 0 && sk - lastStatic > 20
                 lastStatic = sk
+            }
+            // screen recording (a virtual display exists): the game's HDR output compensates the
+            // recorder's fixed HDR->SDR conversion while it runs
+            if (live && tick % 4 == 1) {
+                val rec = (sh.exec("dumpsys SurfaceFlinger --display-id | grep -c 'Virtual display'")?.trim()?.toIntOrNull() ?: 0) > 0
+                if (rec != recording) {
+                    recording = rec
+                    sh.exec("setprop debug.kamifg.rec ${if (rec) 1 else 0}")
+                }
+            } else if (!live && recording) {
+                recording = false
+                sh.exec("setprop debug.kamifg.rec 0")
             }
             if (live) lastLive = System.currentTimeMillis()
             else if (System.currentTimeMillis() - lastLive > 120000) { ui.post { stopSelf() }; break }  // safety net only

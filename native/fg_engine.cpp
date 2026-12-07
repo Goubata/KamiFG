@@ -123,6 +123,7 @@ struct PcDec {
     int32_t kind, mask_ch;
     float mask_pol, bias;
 };
+extern std::atomic<bool> g_kfg_recording;
 struct PcWarp {
     float isx, isy, t;
     int32_t flags;
@@ -1980,6 +1981,14 @@ bool render_generated(FgSwapchain *s, Frame &a, Frame &b, float t, int64_t desir
         double lw = cfg.hdr_panel > 100 ? cfg.hdr_panel : 1000.0;
         pw.hdr_lw = (float)lw;
         pw.hdr_white = (float)std::clamp((double)cfg.hdr_white, 50.0, lw);
+        // screen recording: the system's recorder turns HDR into SDR with a fixed curve that puts
+        // SDR white at the format's nominal peak (1000 nits for HLG) -- whatever the game says. While
+        // it records, SDR white moves up toward that peak so the video keeps the game's colours
+        // (the screen is brighter meanwhile).
+        if (g_kfg_recording.load() && cfg.hdr_rec > 0) {
+            const double target = std::min(1000.0, lw);
+            pw.hdr_white = (float)(pw.hdr_white + (target - pw.hdr_white) * std::clamp(cfg.hdr_rec / 100.0, 0.0, 1.0));
+        }
         pw.hdr_peak = (float)std::clamp((double)cfg.hdr_peak, (double)pw.hdr_white, lw);
         pw.hdr_boost = (float)std::clamp(cfg.hdr_boost / 100.0, 0.0, 1.0);
         pw.hdr_gamma = cfg.hdr_gamma <= 0 ? 0.0f : (float)std::clamp(cfg.hdr_gamma / 100.0, 1.5, 3.0);
@@ -2094,6 +2103,63 @@ void *libandroid() {
 static std::mutex g_win_mu;
 static std::vector<std::pair<ANativeWindow *, FgSwapchain *>> g_win_owner;
 
+// HDR metadata (mastering display + content light levels) on the window, the way the platform's
+// Vulkan loader implements vkSetHdrMetadataEXT: ANativeWindow::perform with
+// NATIVE_WINDOW_SET_BUFFERS_SMPTE2086_METADATA (32) / _CTA861_3_METADATA (33). Without it the
+// compositor assumes a 1000-nit master when it converts the picture to SDR (screen recording),
+// and the recording came out far darker than the game looks. The window layout below is the
+// platform's (system/window.h); it is checked first by setting the dataspace the same way and
+// reading it back through the public API.
+namespace {
+struct NwBase { int magic, version; void *reserved[4]; void (*incRef)(void *); void (*decRef)(void *); };
+struct NwWindow {
+    NwBase common;
+    const uint32_t flags;
+    const int minSwapInterval, maxSwapInterval;
+    const float xdpi, ydpi;
+    intptr_t oem[4];
+    int (*setSwapInterval)(NwWindow *, int);
+    void *dequeueBuffer_DEPRECATED, *lockBuffer_DEPRECATED, *queueBuffer_DEPRECATED;
+    int (*query)(const NwWindow *, int, int *);
+    int (*perform)(NwWindow *, int, ...);
+};
+struct XyColor { float x, y; };
+struct Smpte2086 { XyColor r, g, b, white; float maxLum, minLum; };
+struct Cta8613 { float maxCll, maxFall; };
+}  // namespace
+
+static void hdr_metadata(FgSwapchain *s, bool on) {
+    NwWindow *w = (NwWindow *)s->win;
+    if (!w || w->common.magic != (('_' << 24) | ('w' << 16) | ('n' << 8) | 'd') || !w->perform) {
+        LOGW("fg: HDR metadata: unknown window layout");
+        return;
+    }
+    static int verified = -1;  // the op numbering, checked once
+    if (verified < 0) {
+        const int32_t was = ANativeWindow_getBuffersDataSpace(s->win);
+        const int32_t probe = (6 << 16) | (8 << 22);  // BT2020 HLG
+        int rc = w->perform(w, 19 /* SET_BUFFERS_DATASPACE */, probe);
+        verified = rc == 0 && ANativeWindow_getBuffersDataSpace(s->win) == probe ? 1 : 0;
+        ANativeWindow_setBuffersDataSpace(s->win, was);
+        LOGI("fg: HDR metadata path %s", verified ? "verified" : "not available");
+    }
+    if (!verified) return;
+    Smpte2086 m{{0.708f, 0.292f}, {0.170f, 0.797f}, {0.131f, 0.046f}, {0.3127f, 0.3290f},
+                (float)std::max(s->cfg.hdr_peak, 400), 0.0005f};
+    // content light: the brightest highlight is the peak; the frame average sits near SDR white
+    Cta8613 c{(float)std::max(s->cfg.hdr_peak, s->cfg.hdr_white), (float)s->cfg.hdr_white};
+    int r1 = 0, r2 = 0;
+    if (on) {
+        r1 = w->perform(w, 32 /* SET_BUFFERS_SMPTE2086_METADATA */, &m);
+        r2 = w->perform(w, 33 /* SET_BUFFERS_CTA861_3_METADATA */, &c);
+    } else {
+        r1 = w->perform(w, 32, (const Smpte2086 *)nullptr);
+        r2 = w->perform(w, 33, (const Cta8613 *)nullptr);
+    }
+    LOGI("fg: HDR metadata %s (max %.0f nits, CLL %.0f FALL %.0f, rc %d/%d)", on ? "set" : "cleared", m.maxLum, c.maxCll,
+         c.maxFall, r1, r2);
+}
+
 void hdr_set(FgSwapchain *s, bool on) {
     if ((int)on == s->hdr_on) return;
     if (!s->win) {
@@ -2111,6 +2177,7 @@ void hdr_set(FgSwapchain *s, bool on) {
     // recording) decodes the buffer with swapped/shifted colours; without it both are right.
     const int32_t ds = s->cfg.hdr_ds ? s->cfg.hdr_ds : (6 << 16) | ((s->cfg.hdr_tf ? 7 : 8) << 22);
     int32_t r = setDs(s->win, on ? ds : s->ds_orig);
+    if (s->cfg.hdr_meta) hdr_metadata(s, on && r == 0);
     LOGI("fg: HDR output %s (%s, dataspace 0x%x, rc %d)", on ? "on" : "off", s->cfg.hdr_tf ? "PQ" : "HLG",
          on ? ds : s->ds_orig, r);
     s->hdr_on = on ? (r == 0 ? 1 : -2) : 0;  // a refused dataspace must not get converted pixels
@@ -2120,6 +2187,30 @@ void hdr_set(FgSwapchain *s, bool on) {
 //   debug.kamifg.hdr_pkg = <package>,  debug.kamifg.hdr = "on peak white boost gamma contrast sat"
 // and every running game polls the property serial (cheap, no IPC). A value present before
 // this swapchain started is ignored: the saved per-app settings stay authoritative.
+// screen recording running (debug.kamifg.rec = 1, set by the app while a virtual display exists)
+std::atomic<bool> g_kfg_recording{false};
+void rec_live() {
+    static const prop_info *pi = nullptr;
+    static int64_t next_find = 0;
+    static uint32_t last = 0;
+    if (!pi) {
+        const int64_t t = now_ns();
+        if (t < next_find) return;
+        next_find = t + 1000000000LL;
+        pi = __system_property_find("debug.kamifg.rec");
+        if (!pi) return;
+    }
+    uint32_t serial = __system_property_serial(pi);
+    if (serial == last) return;
+    last = serial;
+    char val[PROP_VALUE_MAX] = {};
+    __system_property_read_callback(pi, [](void *c, const char *, const char *v, uint32_t) {
+        strncpy((char *)c, v, PROP_VALUE_MAX - 1); }, val);
+    const bool on = val[0] == '1';
+    if (on != g_kfg_recording.load()) LOGI("fg: screen recording %s", on ? "started (HDR recording compensation)" : "stopped");
+    g_kfg_recording = on;
+}
+
 void hdr_live(FgSwapchain *s) {
     static const prop_info *pi = nullptr;
     static const prop_info *pk = nullptr;
@@ -2379,6 +2470,7 @@ void pacer_main(FgSwapchain *s) {
         }
 
         hdr_live(s);  // in-game HDR panel (one atomic read per loop when unchanged)
+        rec_live();
         light_live(s);
         if (s->npu) s->npu->maybe_recheck();
 
