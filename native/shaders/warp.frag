@@ -23,6 +23,8 @@ layout(binding = 7) uniform mediump sampler2D AoA;
 layout(binding = 8) uniform mediump sampler2D AoB;
 layout(binding = 9) uniform sampler2D RfA;   // reflection: weight, mirror line, axis
 layout(binding = 10) uniform sampler2D RfB;  // a third frame (before A) for the static-overlay lock
+layout(binding = 11) uniform mediump sampler2D ShA;  // fine 3D shading from the game's depth: r = multiplier
+layout(binding = 12) uniform mediump sampler2D ShB;
 
 layout(push_constant) uniform P {
     vec2 inv_size;
@@ -327,12 +329,21 @@ vec3 refl_col(mediump sampler2D Col, vec2 pos) {
 // 4096: lighting; it moves with the same vectors as the colours, so a generated frame's
 // shading matches its own content. 16384: A's not available (use B's). 32768: B's not ready
 // in time (use A's, the previous frame's) so the lighting never blinks.
+// fine 3D shading: five taps over 1.5 of its texels -- smooths the ray-march pattern on shadow
+// edges (a soft penumbra) while keeping their shape
+float shade_at(mediump sampler2D Sh, vec2 uv) {
+    vec2 t = 1.5 / vec2(textureSize(Sh, 0));
+    return 0.4 * texture(Sh, uv).r + 0.15 * (texture(Sh, uv + vec2(t.x, t.y)).r + texture(Sh, uv + vec2(-t.x, t.y)).r +
+                                             texture(Sh, uv + vec2(t.x, -t.y)).r + texture(Sh, uv - t).r);
+}
+
 void apply_ao() {
     vec2 p = gl_FragCoord.xy;
     bool useA = (pc.flags & 32768) != 0 || ((pc.flags & 16384) == 0 && g_wb < 0.5);
     // the nearer frame's lighting only: blending two frames' shadows would draw them twice
     vec2 q = useA ? p + g_fa : p + g_fb;
     vec4 l = useA ? lit_up(AoA, RfA, A, q) : lit_up(AoB, RfB, B, q);  // a: multiplier, rgb: added light
+    l.a *= useA ? shade_at(ShA, q * pc.inv_size) : shade_at(ShB, q * pc.inv_size);  // shadows at near full resolution
     vec3 add = l.rgb;
     if (g_rf.x > 0.003) add += g_rf.x * (useA ? refl_col(A, q) : refl_col(B, q));
     if ((pc.flags & 8192) != 0) {  // debug: the lighting alone on grey

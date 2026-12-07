@@ -6,10 +6,13 @@
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D Dep;
 layout(binding = 1, std430) writeonly buffer O { uint d[]; } o;
+layout(binding = 2, r32f) uniform writeonly image2D Hi;  // fine depth for the 3D lighting (tensor orientation)
 layout(push_constant) uniform P {
     int dw, dh;
     int transpose;
     int conventional;  // 1: depth grows with distance (1 = far)
+    int mode;          // 0: the coarse tensor, 1: the fine image
+    int hw, hh;
 } pc;
 
 float fetch(int tx, int ty) {
@@ -26,6 +29,13 @@ float fetch(int tx, int ty) {
 
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.mode == 1) {  // fine: one nearest tap (no blend across outlines), raw inverse depth
+        if (g.x >= pc.hw || g.y >= pc.hh) return;
+        vec2 tuv = (vec2(g) + 0.5) / vec2(pc.hw, pc.hh);
+        float d = textureLod(Dep, pc.transpose != 0 ? tuv.yx : tuv, 0.0).r;
+        imageStore(Hi, g, vec4(pc.conventional != 0 ? 1.0 - d : d));
+        return;
+    }
     int x0 = g.x * 2;
     if (x0 >= pc.dw || g.y >= pc.dh) return;
     o.d[(g.y * pc.dw + x0) >> 1] = packHalf2x16(vec2(fetch(x0, g.y), fetch(x0 + 1, g.y)));

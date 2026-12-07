@@ -138,7 +138,7 @@ struct PcDpack {
     float isx, isy;
 };
 struct PcGd {
-    int32_t dw, dh, transpose, conventional;
+    int32_t dw, dh, transpose, conventional, mode, hw, hh;
 };
 struct PcAo {
     int32_t aw, ah, transpose, dw, dh, tw, th, mode;
@@ -151,6 +151,8 @@ struct PcAo {
     float med, mad;
     float sund;
     float lx, ly, lz, lconf;  // light direction estimated from the game's shading
+    int32_t hw, hh;           // fine game depth image
+    int32_t frame;            // rotates the sampling pattern (averaged over frames)
 };
 
 struct Frame {
@@ -230,7 +232,10 @@ struct FgSwapchain {
     Img rfImg[S];  // reflections: weight, mirror line, axis (full-res colour fetched in the warp)
     Buf sunGrid;   // HUD likelihood at the CPU sun-search grid
     Img hudImg;
-    Img depImg;  // depth tensor as a texture (hardware bilinear for the lighting pass)  // persistent HUD/UI likelihood (lighting only on the 3D scene)
+    Img depImg;
+    Img shImg[S];              // fine 3D shading (game depth), swapchain orientation, half its size
+    Img gdHi[S];               // the game's depth at half its resolution (3D shadows, AO)
+    uint32_t ghw = 0, ghh = 0;  // depth tensor as a texture (hardware bilinear for the lighting pass)  // persistent HUD/UI likelihood (lighting only on the 3D scene)
     Pipe pDpack, pAo, pGd;
     VkShaderModule lmod[3]{};
     VkSampler sampN = VK_NULL_HANDLE;  // nearest, for depth formats
@@ -428,7 +433,7 @@ VkShaderModule make_module(FgSwapchain *s, const uint32_t *code, size_t bytes) {
 
 // types: 'c' combined image sampler, 's' storage image, 'b' storage buffer
 bool make_layout(FgSwapchain *s, Pipe &p, const char *types, VkShaderStageFlags stage, uint32_t pc_size) {
-    VkDescriptorSetLayoutBinding b[12]{};
+    VkDescriptorSetLayoutBinding b[16]{};
     uint32_t n = (uint32_t)strlen(types);
     for (uint32_t i = 0; i < n; i++) {
         b[i].binding = i;
@@ -493,7 +498,7 @@ bool make_warp(FgSwapchain *s, VkShaderModule vs, VkShaderModule fs) {
     rci.dependencyCount = 1;
     rci.pDependencies = &dep;
     if (f.CreateRenderPass(s->dev, &rci, nullptr, &s->rp) != VK_SUCCESS) return false;
-    if (!make_layout(s, s->pWarp, "cccccbccccc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
+    if (!make_layout(s, s->pWarp, "cccccbccccccc", VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PcWarp))) return false;
 
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -561,9 +566,9 @@ Wr SI(const Img &i) { return {Wr::SI, i.view, VK_NULL_HANDLE}; }
 Wr SB(const Buf &b) { return {Wr::SB, VK_NULL_HANDLE, b.buf}; }
 
 void write_set(FgSwapchain *s, VkDescriptorSet set, std::initializer_list<Wr> ws) {
-    VkWriteDescriptorSet w[12]{};
-    VkDescriptorImageInfo ii[12]{};
-    VkDescriptorBufferInfo bi[12]{};
+    VkWriteDescriptorSet w[16]{};
+    VkDescriptorImageInfo ii[16]{};
+    VkDescriptorBufferInfo bi[16]{};
     uint32_t n = 0;
     for (const Wr &x : ws) {
         w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -848,7 +853,7 @@ bool setup(FgSwapchain *s) {
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->dummyFlow), C(s->dummyMask),
                        SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->dummyMask), C(s->dummyMask), C(s->dummyFlow),
-                       C(s->dummyFlow)});
+                       C(s->dummyFlow), C(s->dummyMask), C(s->dummyMask)});
         }
     }
 
@@ -1008,7 +1013,8 @@ bool setup_npu(FgSwapchain *s) {
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->npuFlow[p]), C(s->npuMask[p]),
                        SB(s->stats), C(s->hist[(b + S - 2) % S]), C(s->light ? s->aoImg[a] : s->dummyMask),
                        C(s->light ? s->aoImg[b] : s->dummyMask), C(s->light ? s->rfImg[a] : s->dummyFlow),
-                       C(s->light ? s->rfImg[b] : s->dummyFlow)});
+                       C(s->light ? s->rfImg[b] : s->dummyFlow), C(s->light ? s->shImg[a] : s->dummyMask),
+                       C(s->light ? s->shImg[b] : s->dummyMask)});
         }
     }
     for (int p = 0; p < 2; p++) {
@@ -1057,14 +1063,17 @@ static void estimate_light(FgSwapchain *s, int slot, const _Float16 *rgb, const 
         float u = (x + 0.5f) / dw, v = (y + 0.5f) / dh;
         return std::array<float, 4>{(u * 2 - 1) * tx * z, (1 - v * 2) * ty * z, z, inv};
     };
-    double A[4][4]{}, B[4]{};
-    int cnt = 0;
-    const int st = std::max(2, dw / 96);
-    for (int y = st; y < dh - st; y += st)
-        for (int x = st; x < dw - st; x += st) {
+    // normals on a coarse grid
+    const int st = std::max(2, dw / 128);
+    const int gw = dw / st, gh = dh / st;
+    std::vector<std::array<float, 5>> G((size_t)gw * gh);  // n.xyz, z, lum (z<=0: invalid)
+    for (int gy = 1; gy < gh - 1; gy++)
+        for (int gx = 1; gx < gw - 1; gx++) {
+            const int x = gx * st, y = gy * st;
+            auto &o = G[(size_t)gy * gw + gx];
+            o[3] = 0;
             auto p = P(x, y), a = P(x + 1, y), b = P(x, y + 1), a2 = P(x - 1, y), b2 = P(x, y - 1);
             if (p[3] <= 1e-5f) continue;  // sky
-            // one-sided differences on the same surface (the nearer neighbour of each pair)
             float dx[3], dy[3];
             bool fx = std::fabs(a[2] - p[2]) < std::fabs(p[2] - a2[2]), fy = std::fabs(b[2] - p[2]) < std::fabs(p[2] - b2[2]);
             for (int k = 0; k < 3; k++) {
@@ -1081,46 +1090,91 @@ static void estimate_light(FgSwapchain *s, int slot, const _Float16 *rgb, const 
             const _Float16 *c = rgb + ((size_t)ry * tw + rx) * 3;
             float lum = 0.2126f * (float)c[0] + 0.7152f * (float)c[1] + 0.0722f * (float)c[2];
             if (lum > 0.97f || lum < 0.02f) continue;  // clipped
-            float f[4] = {1.0f, n[0], n[1], n[2]};
-            for (int i = 0; i < 4; i++) {
-                B[i] += f[i] * lum;
-                for (int j = 0; j < 4; j++) A[i][j] += f[i] * f[j];
-            }
-            cnt++;
+            o = {n[0], n[1], n[2], p[2], lum};
         }
+    // pairs across a crease of the SAME object (a crate's top and side, a pillar's two faces):
+    // same material, different orientation -> the brightness ratio depends on the light only.
+    struct Pair { float n1[3], n2[3], r; };
+    std::vector<Pair> pairs;
+    double yw = 0, tw_ = 0;  // how much the pairs differ in the vertical (elevation information)
+    const int off = 3;
+    for (int gy = 1; gy < gh - 1 - off; gy++)
+        for (int gx = 1; gx < gw - 1 - off; gx++) {
+            const auto &p = G[(size_t)gy * gw + gx];
+            if (p[3] <= 0) continue;
+            for (int d = 0; d < 2; d++) {
+                const auto &q = G[(size_t)(gy + d * off) * gw + gx + (1 - d) * off];
+                if (q[3] <= 0 || std::fabs(q[3] - p[3]) > 0.04f * p[3]) continue;  // not touching
+                float dn = p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+                if (dn > 0.85f || dn < -0.2f) continue;  // flat (no crease) or unrelated
+                Pair pr{{p[0], p[1], p[2]}, {q[0], q[1], q[2]}, std::log(p[4] / q[4])};
+                pairs.push_back(pr);
+                yw += (p[1] - q[1]) * (p[1] - q[1]);
+                tw_ += (p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2]);
+            }
+        }
+    const int cnt = (int)pairs.size();
+    // search the light over the upper hemisphere with the game-like model
+    // brightness = albedo * (ambient + max(N.L, 0)): the face turned away is not lit at all
     float L[4] = {0, 0, 0, 0};
-    if (cnt > 200) {
-        for (int i = 0; i < 4; i++) A[i][i] += 1e-3 * cnt;  // ridge: few surface orientations visible
-        // Gauss-Jordan
-        double M[4][5];
-        for (int i = 0; i < 4; i++) { for (int j = 0; j < 4; j++) M[i][j] = A[i][j]; M[i][4] = B[i]; }
-        bool ok = true;
-        for (int i = 0; i < 4 && ok; i++) {
-            int pv = i;
-            for (int r = i + 1; r < 4; r++) if (std::fabs(M[r][i]) > std::fabs(M[pv][i])) pv = r;
-            if (std::fabs(M[pv][i]) < 1e-12) { ok = false; break; }
-            for (int j = 0; j < 5; j++) std::swap(M[i][j], M[pv][j]);
-            for (int r = 0; r < 4; r++) if (r != i) {
-                double k = M[r][i] / M[i][i];
-                for (int j = 0; j < 5; j++) M[r][j] -= k * M[i][j];
+    if (cnt > 40) {
+        double e0 = 0;
+        for (const Pair &p : pairs) e0 += std::fabs(p.r);
+        e0 /= cnt;  // no light direction at all (every face equally bright)
+        double best = 1e30;
+        float bl[3] = {0, 0, 0};
+        auto eval = [&](float el, float az, float amb) {
+            const float Lv[3] = {std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az)};
+            double e = 0;
+            for (const Pair &p : pairs) {
+                float a = std::max(p.n1[0] * Lv[0] + p.n1[1] * Lv[1] + p.n1[2] * Lv[2], 0.0f);
+                float b = std::max(p.n2[0] * Lv[0] + p.n2[1] * Lv[1] + p.n2[2] * Lv[2], 0.0f);
+                e += std::fabs(std::log((amb + a) / (amb + b)) - p.r);
             }
+            if (e < best) { best = e; bl[0] = Lv[0]; bl[1] = Lv[1]; bl[2] = Lv[2]; }
+        };
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 40; j++)
+                for (float amb : {0.4f, 1.0f}) eval(0.05f + 1.35f * i / 11.0f, -3.14159f + 6.28318f * j / 40.0f, amb);
+        best /= cnt;
+        double el = std::asin(std::clamp((double)bl[1], -1.0, 1.0));
+        double hl = std::sqrt(bl[0] * bl[0] + bl[2] * bl[2]);
+        // creases between vertical faces (pillars, building corners) tell the horizontal
+        // direction only: with little vertical information the elevation leans on a typical one
+        const double yinfo = tw_ > 0 ? yw / tw_ : 0.0;
+        const double ew = std::clamp(yinfo / 0.25, 0.0, 1.0);
+        el = ew * el + (1.0 - ew) * 0.6;
+        static int dbg_n = 0;
+        if (s->cfg.light_debug && (dbg_n++ % 60) == 0)
+            LOGI("fg: light estimate L=(%.2f %.2f %.2f) err=%.3f/%.3f yinfo=%.2f pairs=%d", bl[0], bl[1], bl[2], best, e0, yinfo, cnt);
+        if (hl > 1e-3 && best < e0) {
+            L[0] = (float)(bl[0] / hl * std::cos(el)); L[1] = (float)std::sin(el); L[2] = (float)(bl[2] / hl * std::cos(el));
+            L[3] = std::clamp((float)((e0 - best) / std::max(e0, 1e-4) * 2.5), 0.0f, 1.0f) * std::min(1.0f, cnt / 150.0f);
         }
-        if (ok) {
-            double bx = M[1][4] / M[1][1], by = M[2][4] / M[2][2], bz = M[3][4] / M[3][3], a0 = M[0][4] / M[0][0];
-            double bl = std::sqrt(bx * bx + by * by + bz * bz);
-            if (bl > 1e-4 && by > 0.0) {  // light from above (light from below: no estimate)
-                L[0] = (float)(bx / bl); L[1] = (float)(by / bl); L[2] = (float)(bz / bl);
-                L[3] = std::clamp((float)(bl / std::max(std::fabs(a0) + bl, 1e-4)) * 2.0f, 0.0f, 1.0f);  // shading contrast
+    }
+    {
+        static int dumped = 0;
+        if (s->cfg.light_debug && ++dumped == 200) {  // colours and depth of one frame, offline checks
+            FILE *f = fopen("/data/data/io.kamifg.app/cache/light_dump.bin", "wb");
+            if (f) {
+                int32_t hd[4] = {tw, th, dw, dh};
+                fwrite(hd, 4, 4, f);
+                fwrite(&med, 4, 1, f);
+                fwrite(&mad, 4, 1, f);
+                fwrite(rgb, 2, (size_t)tw * th * 3, f);
+                fwrite(dep, 2, (size_t)dw * dh, f);
+                fclose(f);
             }
         }
     }
     const float k = 0.15f;
     if (L[3] > 0.0f) {
-        for (int i = 0; i < 3; i++) E[i] += k * (L[i] - E[i]);
+        // clear fits move it, weak ones barely: the light of a scene does not jump around
+        for (int i = 0; i < 3; i++) E[i] += k * L[3] * L[3] * (L[i] - E[i]);
         float n = std::sqrt(E[0] * E[0] + E[1] * E[1] + E[2] * E[2]);
         if (n > 1e-6f) for (int i = 0; i < 3; i++) E[i] /= n;
     }
-    E[3] += k * (L[3] - E[3]);
+    E[3] += 0.05f * (L[3] - E[3]);
     memcpy(s->ldir[slot], E, sizeof(float) * 4);
 }
 
@@ -1220,6 +1274,18 @@ static bool game_depth_normalize(FgSwapchain *s, Buf &out, int slot) {
         // compression here flattened the floor's slope near the camera)
         h[i] = (_Float16)std::min((float)((v[i] - med) / mad), 200.0f);
     }
+    {
+        static int dumped = 0;
+        if (s->cfg.light_debug && ++dumped == 200) {  // one frame of raw depth for offline checks
+            FILE *f = fopen("/data/data/io.kamifg.app/cache/gd_dump.bin", "wb");
+            if (f) {
+                int32_t hd[2] = {s->ldw, s->ldh};
+                fwrite(hd, 4, 2, f);
+                fwrite(v.data(), 4, n, f);
+                fclose(f);
+            }
+        }
+    }
     s->gd_norm[slot][0] = med;
     s->gd_norm[slot][1] = (float)mad;
     s->gd_norm[slot][2] = 1.0f;
@@ -1278,8 +1344,12 @@ void light_worker(FgSwapchain *s) {
 bool setup_light(FgSwapchain *s) {
     const NpuInfo &di = s->npu->depth_info();
     s->ltw = di.w; s->lth = di.h; s->ldw = di.ow; s->ldh = di.oh;
-    s->aow = s->transpose ? (uint32_t)s->lth : (uint32_t)s->ltw;
-    s->aoh = s->transpose ? (uint32_t)s->ltw : (uint32_t)s->lth;
+    // lighting image: twice the depth tensor per axis (shadow outlines at a usable resolution)
+    s->aow = 2 * (s->transpose ? (uint32_t)s->lth : (uint32_t)s->ltw);
+    s->aoh = 2 * (s->transpose ? (uint32_t)s->ltw : (uint32_t)s->lth);
+    // fine game depth: half the swapchain, tensor orientation
+    s->ghw = (s->transpose ? s->ext.height : s->ext.width) / 2;
+    s->ghh = (s->transpose ? s->ext.width : s->ext.height) / 2;
     s->lmod[0] = make_module(s, k_dpack_comp, sizeof(k_dpack_comp));
     s->lmod[1] = make_module(s, k_ao_comp, sizeof(k_ao_comp));
     s->lmod[2] = make_module(s, k_gdepth_comp, sizeof(k_gdepth_comp));
@@ -1289,16 +1359,18 @@ bool setup_light(FgSwapchain *s) {
         sc.addressModeU = sc.addressModeV = sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (s->f->CreateSampler(s->dev, &sc, nullptr, &s->sampN) != VK_SUCCESS) return false;
     }
-    if (!make_compute(s, s->pGd, s->lmod[2], "cb", sizeof(PcGd)) ||
+    if (!make_compute(s, s->pGd, s->lmod[2], "cbs", sizeof(PcGd)) ||
         !make_compute(s, s->pDpack, s->lmod[0], "cb", sizeof(PcDpack)) ||
-        !make_compute(s, s->pAo, s->lmod[1], "bsbbssssbsc", sizeof(PcAo)))
+        !make_compute(s, s->pAo, s->lmod[1], "bsbbssssbsccss", sizeof(PcAo)))
         return false;
     const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (int i = 0; i < S; i++) {
         if (!make_buf(s, s->dpk[i], (di.in_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true) ||
             !make_buf(s, s->dout[i], (di.out_bytes + 3) & ~size_t(3), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false) ||
             !make_img(s, s->aoImg[i], s->aow, s->aoh, VK_FORMAT_R8G8B8A8_UNORM, su) ||
-            !make_img(s, s->rfImg[i], s->aow, s->aoh, VK_FORMAT_R16G16B16A16_SFLOAT, su))
+            !make_img(s, s->rfImg[i], s->aow, s->aoh, VK_FORMAT_R16G16B16A16_SFLOAT, su) ||
+            !make_img(s, s->gdHi[i], s->ghw, s->ghh, VK_FORMAT_R32_SFLOAT, su) ||
+            !make_img(s, s->shImg[i], s->ext.width / 2, s->ext.height / 2, VK_FORMAT_R8G8B8A8_UNORM, su))
             return false;
         s->sDpack[i] = alloc_set(s, s->pDpack);
         s->sGd[i] = alloc_set(s, s->pGd);
@@ -1314,15 +1386,17 @@ bool setup_light(FgSwapchain *s) {
         s->sAo[i] = alloc_set(s, s->pAo);
         write_set(s, s->sAo[i], {SB(s->dout[i]), SI(s->aoImg[i]), SB(s->dpk[i]), SB(s->dpk[pv]), SI(s->hudImg),
                                  SI(s->aoImg[pv]), SI(s->rfImg[i]), SI(s->rfImg[pv]), SB(s->sunGrid),
-                                 SI(s->depImg), C(s->depImg)});
+                                 SI(s->depImg), C(s->depImg), C(s->gdHi[i]), SI(s->shImg[i]), SI(s->shImg[pv])});
     }
     VkCommandBuffer cb;
     int k = sub_begin(s, &cb);
-    for (int i = 0; i <= 2 * S + 1; i++) {
-        VkImage im = i < S ? s->aoImg[i].img : i < 2 * S ? s->rfImg[i - S].img : i == 2 * S ? s->hudImg.img : s->depImg.img;
+    for (int i = 0; i <= 4 * S + 1; i++) {
+        VkImage im = i < S ? s->aoImg[i].img : i < 2 * S ? s->rfImg[i - S].img : i == 2 * S ? s->hudImg.img
+                   : i == 2 * S + 1 ? s->depImg.img : i < 3 * S + 2 ? s->gdHi[i - 2 * S - 2].img : s->shImg[i - 3 * S - 2].img;
         img_barrier(s, cb, im, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkClearColorValue cv{};  // no lighting, no HUD known yet
+        if (i < S || i >= 3 * S + 2) cv.float32[0] = cv.float32[1] = cv.float32[2] = cv.float32[3] = i < S ? 0.0f : 1.0f;
         if (i < S) cv.float32[3] = 1.0f;
         VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         s->f->CmdClearColorImage(cb, im, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rr);
@@ -1339,7 +1413,8 @@ bool setup_light(FgSwapchain *s) {
             write_set(s, s->sWarp[b][p],
                       {C(s->hist[a]), C(s->hist[b]), C(s->flowFinal[b]), C(s->tw ? s->npuFlow[p] : s->dummyFlow),
                        C(s->tw ? s->npuMask[p] : s->dummyMask), SB(s->stats), C(s->hist[(b + S - 2) % S]),
-                       C(s->aoImg[a]), C(s->aoImg[b]), C(s->rfImg[a]), C(s->rfImg[b])});
+                       C(s->aoImg[a]), C(s->aoImg[b]), C(s->rfImg[a]), C(s->rfImg[b]), C(s->shImg[a]),
+                       C(s->shImg[b])});
     }
     s->light_thread = std::thread(light_worker, s);
     LOGI("fg: neural lighting on (depth %dx%d -> %dx%d, AO %ux%u)", s->ltw, s->lth, s->ldw, s->ldh, s->aow, s->aoh);
@@ -1369,8 +1444,14 @@ void light_pack(FgSwapchain *s, const Frame &fr) {
         s->gd_seq = gs;
         VkDescriptorImageInfo ii{s->sampN, gv, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo bi{s->dout[fr.slot].buf, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-        w[0].dstSet = w[1].dstSet = s->sGd[fr.slot];
+        VkDescriptorImageInfo hi{VK_NULL_HANDLE, s->gdHi[fr.slot].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w[3]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+                                  {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        w[0].dstSet = w[1].dstSet = w[2].dstSet = s->sGd[fr.slot];
+        w[2].dstBinding = 2;
+        w[2].descriptorCount = 1;
+        w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[2].pImageInfo = &hi;
         w[0].dstBinding = 0;
         w[0].descriptorCount = 1;
         w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1379,12 +1460,15 @@ void light_pack(FgSwapchain *s, const Frame &fr) {
         w[1].descriptorCount = 1;
         w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w[1].pBufferInfo = &bi;
-        s->f->UpdateDescriptorSets(s->dev, 2, w, 0, nullptr);
-        PcGd gp{s->ldw, s->ldh, s->transpose ? 1 : 0, s->gd_conv == 1 ? 1 : 0};
+        s->f->UpdateDescriptorSets(s->dev, 3, w, 0, nullptr);
+        PcGd gp{s->ldw, s->ldh, s->transpose ? 1 : 0, s->gd_conv == 1 ? 1 : 0, 0, (int32_t)s->ghw, (int32_t)s->ghh};
         s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pGd.pipe);
         s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pGd.layout, 0, 1, &s->sGd[fr.slot], 0, nullptr);
         s->f->CmdPushConstants(cb, s->pGd.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
         s->f->CmdDispatch(cb, groups((uint32_t)s->ldw / 2, 16), groups((uint32_t)s->ldh, 8), 1);
+        gp.mode = 1;
+        s->f->CmdPushConstants(cb, s->pGd.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
+        s->f->CmdDispatch(cb, groups(s->ghw, 16), groups(s->ghh, 8), 1);
         game = true;
     }
     barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
@@ -1443,14 +1527,16 @@ void light_service(FgSwapchain *s) {
                 s->last_zero > 0.008 ? 1.0f : 0.0f,  // the picture changes: camera / scene moving
                 s->ao_seq[(i + S - 1) % S] + 1 == d ? 1 : 0, s->wet, c.light_debug,
                 s->gd_norm[i][2] > 0.5f ? 1 : 0, s->gd_norm[i][0], s->gd_norm[i][1], s->sun[i][3],
-                s->ldir[i][0], s->ldir[i][1], s->ldir[i][2], s->ldir[i][3]};
+                s->ldir[i][0], s->ldir[i][1], s->ldir[i][2], s->ldir[i][3],
+                (int32_t)s->ghw, (int32_t)s->ghh, (int32_t)(d & 0x7fffffff)};
         s->f->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.pipe);
         s->f->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pAo.layout, 0, 1, &s->sAo[i], 0, nullptr);
         // HUD learning, its dilation, then the lighting (each pass sees the previous one's writes)
-        for (int m : {3, 0, 2, 1}) {
+        for (int m : {3, 0, 2, 1, 4}) {
             pc.mode = m;
             s->f->CmdPushConstants(cb, s->pAo.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             if (m == 3) s->f->CmdDispatch(cb, groups((uint32_t)s->ldw, 16), groups((uint32_t)s->ldh, 8), 1);
+            else if (m == 4) s->f->CmdDispatch(cb, groups(s->ext.width / 2, 16), groups(s->ext.height / 2, 8), 1);
             else s->f->CmdDispatch(cb, groups(s->aow, 16), groups(s->aoh, 8), 1);
             barrier_compute(s, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
@@ -2622,6 +2708,7 @@ void fg_swapchain_destroy(FgSwapchain *s) {
         if (i == 0) {
             free_img(s, s->hudImg);
             free_img(s, s->depImg);
+            for (int i = 0; i < S; i++) { free_img(s, s->gdHi[i]); free_img(s, s->shImg[i]); }
             free_buf(s, s->sunGrid);
         }
     }
