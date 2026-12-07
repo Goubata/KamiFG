@@ -67,7 +67,7 @@ CC = ['clang++', '--target=aarch64-linux-android31', f'--sysroot={sysroot}', f'-
       '-fno-exceptions', '-fno-rtti', '-fvisibility=hidden', '-fvisibility-inlines-hidden',
       '-ffunction-sections', '-fdata-sections', '-Wall', '-Wextra', '-Wno-unused-parameter',
       '-Wno-missing-field-initializers', '-Wno-unused-function', f'-I{out}', f'-I{qnn}']
-srcs = ['main.cpp', 'config.cpp', 'a64hook.cpp', 'vk_hooks.cpp', 'fg_engine.cpp', 'npu.cpp', 'gl_bridge.cpp']
+srcs = ['main.cpp', 'config.cpp', 'a64hook.cpp', 'vk_hooks.cpp', 'fg_engine.cpp', 'npu.cpp', 'gl_bridge.cpp', 'game_depth.cpp']
 run(CC + ['-shared', '-nostdlib++', '-Wl,-z,defs', *[root / 'native' / s for s in srcs],
           f'{libdir}/libc++_static.a', f'{libdir}/libc++abi.a',
           '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384', '-Wl,--build-id=none',
@@ -78,7 +78,7 @@ shutil.copy(out / 'libkamifg.so', out / 'libkamifg.unstripped.so'); run(['llvm-s
 # self-test library for the settings app (real hooks + engine + a fake game)
 jni = root / 'app/app/src/main/jniLibs/arm64-v8a'
 jni.mkdir(parents=True, exist_ok=True)
-st_srcs = ['config.cpp', 'a64hook.cpp', 'vk_hooks.cpp', 'fg_engine.cpp', 'npu.cpp', 'gl_bridge.cpp', 'selftest/selftest.cpp', 'selftest/gltest.cpp']
+st_srcs = ['config.cpp', 'a64hook.cpp', 'vk_hooks.cpp', 'fg_engine.cpp', 'npu.cpp', 'gl_bridge.cpp', 'game_depth.cpp', 'selftest/selftest.cpp', 'selftest/gltest.cpp']
 run(CC + ['-shared', '-nostdlib++', '-Wl,-z,defs', *[root / 'native' / s for s in st_srcs],
           f'{libdir}/libc++_static.a', f'{libdir}/libc++abi.a',
           '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-z,max-page-size=16384',

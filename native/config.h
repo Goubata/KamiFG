@@ -78,6 +78,7 @@ struct FgConfig {
     int32_t ts_gain;
     int32_t light;             // experimental neural lighting (NPU depth -> AO)
     int32_t interp;            // frame generation on (0: HDR / lighting only, frames passed through)
+    int32_t light_game_depth;  // lighting uses the game's own depth buffer when it can be read (Vulkan)
     int32_t light_ao;          // AO strength %
     int32_t light_debug;       // show the lighting only
     int32_t light_bloom;       // bloom %
@@ -134,6 +135,7 @@ static inline void fg_config_defaults(FgConfig *c) {
     c->acq_clock = 1;
     c->light = 0;
     c->interp = 1;
+    c->light_game_depth = 1;
     c->light_ao = 60;
     c->light_debug = 0;
     c->light_bloom = 35;

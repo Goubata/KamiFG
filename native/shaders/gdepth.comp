@@ -1,0 +1,32 @@
+#version 450
+// Game depth (copied from the game's own depth buffer) -> the lighting pass's depth tensor:
+// fp16 [dh][dw], tensor orientation (landscape; portrait swapchains are transposed like dpack).
+// Written raw (reversed-Z depth, or 1 - depth for conventional Z: both are proportional to
+// inverse distance for a perspective projection); the CPU normalises it like the NPU output.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D Dep;
+layout(binding = 1, std430) writeonly buffer O { uint d[]; } o;
+layout(push_constant) uniform P {
+    int dw, dh;
+    int transpose;
+    int conventional;  // 1: depth grows with distance (1 = far)
+} pc;
+
+float fetch(int tx, int ty) {
+    vec2 tuv = (vec2(tx, ty) + 0.5) / vec2(pc.dw, pc.dh);
+    vec2 uv = pc.transpose != 0 ? tuv.yx : tuv;
+    vec2 px = 0.25 / vec2(pc.dw, pc.dh);
+    px = pc.transpose != 0 ? px.yx : px;
+    // four taps per texel (the game's depth is much finer than the tensor)
+    float a = textureLod(Dep, uv + vec2(-px.x, -px.y), 0.0).r, b = textureLod(Dep, uv + vec2(px.x, -px.y), 0.0).r;
+    float c = textureLod(Dep, uv + vec2(-px.x, px.y), 0.0).r, e = textureLod(Dep, uv + vec2(px.x, px.y), 0.0).r;
+    if (pc.conventional != 0) { a = 1.0 - a; b = 1.0 - b; c = 1.0 - c; e = 1.0 - e; }
+    return 0.25 * (a + b + c + e);
+}
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    int x0 = g.x * 2;
+    if (x0 >= pc.dw || g.y >= pc.dh) return;
+    o.d[(g.y * pc.dw + x0) >> 1] = packHalf2x16(vec2(fetch(x0, g.y), fetch(x0 + 1, g.y)));
+}

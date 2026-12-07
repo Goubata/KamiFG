@@ -48,6 +48,7 @@ struct Pres {
 };
 std::mutex g_mu;
 std::vector<Pres> g_pres;
+bool g_scene3d = false, g_rain = false;  // self-test scene options (selftest_extra.conf: test_scene=3d, test_rain=1)
 std::map<uint32_t, uint64_t> g_actual;
 
 void on_present(int kind, uint64_t a, uint64_t b, float t, uint32_t, uint32_t id) {
@@ -209,6 +210,11 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
         size_t xn = fread(xb, 1, sizeof(xb), xf);
         fclose(xf);
         fg_config_parse(&g_cfg, xb, xn);
+        std::string x(xb, xn);  // self-test scene options (not engine keys)
+        g_scene3d = x.find("test_scene=3d") != std::string::npos;
+        g_rain = x.find("test_rain=1") != std::string::npos;
+    } else {
+        g_scene3d = g_rain = false;
     }
     g_kamifg_verbose = 1;
     static bool hooked = false;
@@ -285,8 +291,45 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
     std::vector<VkImage> imgs(n);
     vkGetSwapchainImagesKHR(dev, sc, &n, imgs.data());
 
-    // scene pipeline
-    VkAttachmentDescription att{};
+    // scene pipeline. The 3D scene also renders a reversed-Z depth buffer the way mobile games do
+    // (cleared, written, discarded at the end of the pass: never stored to memory)
+    VkImage dimg = VK_NULL_HANDLE;
+    VkDeviceMemory dmem = VK_NULL_HANDLE;
+    VkImageView dview = VK_NULL_HANDLE;
+    if (g_scene3d) {
+        VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ic.imageType = VK_IMAGE_TYPE_2D;
+        ic.format = VK_FORMAT_D32_SFLOAT;
+        ic.extent = {ext.width, ext.height, 1};
+        ic.mipLevels = 1;
+        ic.arrayLayers = 1;
+        ic.samples = VK_SAMPLE_COUNT_1_BIT;
+        ic.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VK(vkCreateImage(dev, &ic, nullptr, &dimg));
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(dev, dimg, &mr);
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        uint32_t mt = 0;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+            if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                mt = i;
+                break;
+            }
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mt;
+        VK(vkAllocateMemory(dev, &mai, nullptr, &dmem));
+        VK(vkBindImageMemory(dev, dimg, dmem, 0));
+        VkImageViewCreateInfo dvi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        dvi.image = dimg;
+        dvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        dvi.format = VK_FORMAT_D32_SFLOAT;
+        dvi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        VK(vkCreateImageView(dev, &dvi, nullptr, &dview));
+    }
+    VkAttachmentDescription atts[2]{};
+    VkAttachmentDescription &att = atts[0];
     att.format = fmt.format;
     att.samples = VK_SAMPLE_COUNT_1_BIT;
     att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -296,15 +339,29 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
     att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference dref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    atts[1].format = VK_FORMAT_D32_SFLOAT;
+    atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkSubpassDescription sub{};
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     sub.colorAttachmentCount = 1;
     sub.pColorAttachments = &ref;
-    VkSubpassDependency dep{VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0};
+    if (g_scene3d) sub.pDepthStencilAttachment = &dref;
+    VkSubpassDependency dep{VK_SUBPASS_EXTERNAL, 0,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                            0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0};
     VkRenderPassCreateInfo rci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    rci.attachmentCount = 1;
-    rci.pAttachments = &att;
+    rci.attachmentCount = g_scene3d ? 2 : 1;
+    rci.pAttachments = atts;
     rci.subpassCount = 1;
     rci.pSubpasses = &sub;
     rci.dependencyCount = 1;
@@ -322,8 +379,9 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
         VK(vkCreateImageView(dev, &vi, nullptr, &views[i]));
         VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         fci.renderPass = rp;
-        fci.attachmentCount = 1;
-        fci.pAttachments = &views[i];
+        VkImageView fv[2] = {views[i], dview};
+        fci.attachmentCount = g_scene3d ? 2 : 1;
+        fci.pAttachments = fv;
         fci.width = ext.width;
         fci.height = ext.height;
         fci.layers = 1;
@@ -334,10 +392,10 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
     smi.pCode = k_fullscreen_vert;
     VkShaderModule vs, fs;
     VK(vkCreateShaderModule(dev, &smi, nullptr, &vs));
-    smi.codeSize = sizeof(k_scene_frag);
-    smi.pCode = k_scene_frag;
+    smi.codeSize = g_scene3d ? sizeof(k_scene3d_frag) : sizeof(k_scene_frag);
+    smi.pCode = g_scene3d ? k_scene3d_frag : k_scene_frag;
     VK(vkCreateShaderModule(dev, &smi, nullptr, &fs));
-    VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pcr;
@@ -380,6 +438,11 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
     gci.pRasterizationState = &rs;
     gci.pMultisampleState = &ms;
     gci.pColorBlendState = &cb;
+    VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    dss.depthTestEnable = VK_TRUE;
+    dss.depthWriteEnable = VK_TRUE;
+    dss.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    if (g_scene3d) gci.pDepthStencilState = &dss;
     gci.layout = pl;
     gci.renderPass = rp;
     VkPipeline pipe;
@@ -458,13 +521,16 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
         rbi.renderPass = rp;
         rbi.framebuffer = fbs[idx];
         rbi.renderArea = {{0, 0}, ext};
+        VkClearValue cvs[2]{};
+        rbi.clearValueCount = g_scene3d ? 2 : 0;
+        rbi.pClearValues = cvs;
         vkCmdBeginRenderPass(c, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         // speed < 0: accelerating camera test, scene time g(t) = t + 0.6 sin(2 pi t) / (2 pi)
         // (the scene speed swings +-60 % once a second); content times are then in g units
         const double g = speed < 0 ? t + 0.6 * sin(6.283185307 * t) / 6.283185307 : t;
-        float pcv[4] = {(float)g, std::fabs(speed), (float)ext.width, (float)ext.height};
-        vkCmdPushConstants(c, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pcv);
+        float pcv[8] = {(float)g, std::fabs(speed), (float)ext.width, (float)ext.height, g_rain ? 1.0f : 0.0f, 1.0f, 0, 0};
+        vkCmdPushConstants(c, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pcv);
         vkCmdDraw(c, 3, 1, 0, 0);
         vkCmdEndRenderPass(c);
         vkEndCommandBuffer(c);
@@ -531,6 +597,9 @@ std::string run(ANativeWindow *win, int src_fps, int target, int seconds, int en
     for (auto f : fbs) vkDestroyFramebuffer(dev, f, nullptr);
     for (auto v : views) vkDestroyImageView(dev, v, nullptr);
     vkDestroyRenderPass(dev, rp, nullptr);
+    if (dview) vkDestroyImageView(dev, dview, nullptr);
+    if (dimg) vkDestroyImage(dev, dimg, nullptr);
+    if (dmem) vkFreeMemory(dev, dmem, nullptr);
     LOGI("selftest: teardown: destroy device");
     vkDestroyDevice(dev, nullptr);
     vkDestroySurfaceKHR(inst, surf, nullptr);

@@ -21,7 +21,9 @@ layout(binding = 4, rgba8) uniform image2D Hud;                      // r: learn
 layout(binding = 5, rgba8) uniform readonly image2D PrevL;          // the previous frame's lighting
 layout(binding = 6, rgba16f) uniform writeonly image2D Rf;
 layout(binding = 7, rgba16f) uniform readonly image2D PrevR;
-layout(binding = 8, std430) buffer G { uint h[]; } grid;  // [0,960): HUD at the sun-search grid (float bits); [960]: rain streak count
+layout(binding = 8, std430) buffer G { uint h[]; } grid;
+layout(binding = 9, r32f) uniform writeonly image2D DepW;  // depth as a texture (mode 3), tensor orientation
+layout(binding = 10) uniform sampler2D DepT;               // the same, bilinear-filtered by the hardware  // [0,960): HUD at the sun-search grid (float bits); [960]: rain streak count
 layout(push_constant) uniform P {
     int aw, ah;      // output image size (game orientation)
     int transpose;
@@ -35,6 +37,11 @@ layout(push_constant) uniform P {
     float moving;    // 1: the camera/scene moves this frame (HUD learning), 0: hold
     int prevok;      // the previous frame's colours and lighting are bound
     float wet;       // 0..1: rain detected (CPU, from the streak count) -> wet, more reflective ground
+    int debug;       // 2 depth, 3 HUD mask, 4 shadows only, 5 reflection weight (debug view)
+    int game;        // depth is the game's own (proportional to inverse distance after med/mad)
+    float med, mad;
+    float sund;      // light source depth (normalised); below -0.4: far (directional light)
+    vec4 ldir;       // light direction from the game's shading (view space), w = confidence
 } pc;
 
 float texel(ivec2 q) {
@@ -44,12 +51,10 @@ float texel(ivec2 q) {
     return (i & 1u) != 0u ? h.y : h.x;
 }
 
-float dep(vec2 tuv) {  // bilinear
-    vec2 x = tuv * vec2(pc.dw, pc.dh) - 0.5;
-    ivec2 i = ivec2(floor(x));
-    vec2 f = x - vec2(i);
-    return mix(mix(texel(i), texel(i + ivec2(1, 0)), f.x), mix(texel(i + ivec2(0, 1)), texel(i + ivec2(1, 1)), f.x), f.y);
-}
+float dep(vec2 tuv) { return textureLod(DepT, tuv, 0.0).r; }  // bilinear (hardware)
+// view space from the game's depth (point-sampled), see the lighting pass
+float zat(vec2 uv) { return 1.0 / max(texel(ivec2(uv * vec2(pc.dw, pc.dh))) * pc.mad + pc.med, 1e-5); }
+vec3 vpos(vec2 uv, float z, float tx, float ty) { return vec3((uv.x * 2.0 - 1.0) * tx, (1.0 - uv.y * 2.0) * ty, 1.0) * z; }
 
 float half_at(uint k) {
     vec2 h = unpackHalf2x16(cbuf.d[k >> 1]);
@@ -103,6 +108,10 @@ float dep_edge(vec2 tuv) {
 
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.mode == 3) {  // depth tensor -> texture (dispatched over the tensor size)
+        if (g.x < pc.dw && g.y < pc.dh) imageStore(DepW, g, vec4(texel(g)));
+        return;
+    }
     if (g.x >= pc.aw || g.y >= pc.ah) return;
     vec2 uv = (vec2(g) + 0.5) / vec2(pc.aw, pc.ah);
     vec2 tuv = pc.transpose != 0 ? uv.yx : uv;
@@ -120,6 +129,15 @@ void main() {
         vec4 hv = imageLoad(Hud, g);
         float h = hv.r;
         if (pc.moving > 0.5 && pc.prevok != 0) {
+            // HUD = stays put while the scene AROUND it moves. Sky, distant buildings or a slowly
+            // drifting floor also barely change -- but then neither do their surroundings.
+            float around = 0.0;
+            for (int k = 0; k < 8; k++) {
+                float an = float(k) * 0.7854;
+                ivec2 q = tq + ivec2(round(vec2(cos(an), sin(an)) * 7.0));
+                vec3 dq = abs(raw(q, false) - raw(q, true));
+                around = max(around, max(dq.r, max(dq.g, dq.b)));
+            }
             vec3 cx = raw(tq + ivec2(1, 0), false), cy = raw(tq + ivec2(0, 1), false);
             vec3 ex = abs(cx - c0), ey = abs(cy - c0);
             float edge = max(max(ex.r, max(ex.g, ex.b)), max(ey.r, max(ey.g, ey.b)));
@@ -128,12 +146,17 @@ void main() {
             float pedge = max(max(qx.r, max(qx.g, qx.b)), max(qy.r, max(qy.g, qy.b)));
             // semi-transparent controls (joystick rings, buttons): the background shows through,
             // so the colour changes -- but the outline stays put with the same strength
-            bool outline = edge > 0.05 && pedge > 0.05 && abs(edge - pedge) < 0.25 * max(edge, pedge) &&
+            bool outline = edge > 0.06 && pedge > 0.06 && abs(edge - pedge) < 0.2 * max(edge, pedge) &&
                            dot(sign(cx - c0), sign(px - p0)) > 1.5 && dot(sign(cy - c0), sign(py - p0)) > 1.5;
-            if (change < 0.012 && edge > 0.03) h = min(1.0, h + 0.15);
-            else if (outline) h = min(1.0, h + 0.08);
-            else if (change < 0.008 && hv.g > 0.5) h = min(1.0, h + 0.05);
-            else if (change > 0.05) h = max(0.0, h - 0.2);
+            bool busy = around > 0.1;  // the scene around this pixel really moved
+            // slow to learn (about 1.5 s of standing still while the scene moves), quick to forget:
+            // slowly drifting scenery (the floor near the horizon) changes before it is learned
+            if (change > 0.03 && !outline) h = max(0.0, h - 0.3);
+            else if (busy && change < 0.008 && (edge > 0.03 || hv.g > 0.5)) h = min(1.0, h + 0.025);
+            else if (busy && outline) h = min(1.0, h + 0.02);
+            // opaque, high-contrast HUD (text, icons) over a still background: learned slowly
+            else if (change < 0.006 && edge > 0.15) h = min(1.0, h + 0.012);
+            else if (!busy && edge < 0.02) h = max(0.0, h - 0.02);  // flat and nothing moves: forget slowly
         }
         imageStore(Hud, g, vec4(h, hv.g, 0.0, 1.0));
         return;
@@ -144,6 +167,20 @@ void main() {
             for (int x = -3; x <= 3; x++)
                 if (abs(x) + abs(y) <= 4)
                     hm = max(hm, imageLoad(Hud, clamp(g + ivec2(x, y), ivec2(0), ivec2(pc.aw, pc.ah) - 1)).r);
+        // enclosed by HUD on all four sides (a minimap's or a button's inside): HUD too
+        if (hm < 0.5) {
+            int found = 0;
+            for (int k = 0; k < 4; k++) {
+                ivec2 d = ivec2(k == 0 ? 1 : k == 1 ? -1 : 0, k == 2 ? 1 : k == 3 ? -1 : 0);
+                for (int r = 2; r <= 30; r += 2) {
+                    ivec2 q = g + d * r;
+                    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(pc.aw, pc.ah)))) break;
+                    if (imageLoad(Hud, q).r > 0.5) { found++; break; }
+                }
+                if (found <= k) break;  // one side open: not enclosed
+            }
+            if (found == 4) hm = 1.0;
+        }
         imageStore(Hud, g, vec4(h, hm, 0.0, 1.0));
         return;
     }
@@ -171,9 +208,85 @@ void main() {
     float rot = float((g.x & 3) * 4 + (g.y & 3)) * 0.3927;
     float jit = float(((g.x & 3) * 4 + (g.y & 3)) * 7 % 16) / 16.0;
 
-    // ---- ambient occlusion: contact-weighted, HUD is not geometry
+    // ---- the game's own depth: everything in real 3D. Pixels are put back in view space (assumed
+    // vertical field of view 60 degrees). Point samples (no interpolation across object outlines:
+    // a blend of an object and the floor far behind it is a surface floating in the air, and
+    // that is what drew a dark rim around everything).
     float ao = 1.0;
-    if (pc.strength > 0.0) {
+    const float ty = 0.577;
+    float tx = ty * float(pc.tw) / float(pc.th);
+    if (pc.strength > 0.0 && pc.game != 0) {
+        float inv0 = texel(ivec2(tuv * tsz)) * pc.mad + pc.med;
+        if (inv0 > 1e-5) {
+            float z0 = 1.0 / inv0;
+            vec3 P = vpos(tuv, z0, tx, ty);
+            // normal: of the two neighbours on each axis the one on the same surface (nearer depth)
+            vec2 e1 = vec2(1.0 / tsz.x, 0.0), e2 = vec2(0.0, 1.0 / tsz.y);
+            vec3 Ax = vpos(tuv + e1, zat(tuv + e1), tx, ty) - P, Bx = P - vpos(tuv - e1, zat(tuv - e1), tx, ty);
+            vec3 Ay = vpos(tuv + e2, zat(tuv + e2), tx, ty) - P, By = P - vpos(tuv - e2, zat(tuv - e2), tx, ty);
+            vec3 dx = abs(Ax.z) < abs(Bx.z) ? Ax : Bx, dy = abs(Ay.z) < abs(By.z) ? Ay : By;
+            vec3 N = normalize(cross(dy, dx));
+            if (dot(N, P) > 0.0) N = -N;  // toward the camera
+
+            // ambient occlusion: neighbours in 3D above this surface and CLOSE to it. An object
+            // standing in front far away from the surface (an outline over the background) is no
+            // occluder -- only real contact (a crate on the floor, a corner) darkens.
+            float R = 0.05 / max(pc.med, 1e-5);  // a fraction of the scene's typical distance
+            float rs = R / z0 / (2.0 * ty);       // on screen (uv, vertical)
+            float occ = 0.0;
+            for (int i = 0; i < 8; i++) {
+                float an = rot + float(i) * 0.7854;
+                vec2 dir = vec2(cos(an) / asp, sin(an));
+                for (int j = 1; j <= 2; j++) {
+                    float f = (float(j) - 0.5 + 0.5 * jit) / 2.0;
+                    vec2 q = tuv + dir * rs * f;
+                    vec3 v = vpos(q, zat(q), tx, ty) - P;
+                    float dist = length(v);
+                    float up = dot(N, v) / max(dist, 1e-6);
+                    occ += max(up - 0.15, 0.0) * (1.0 - smoothstep(0.5 * R, R, dist)) * (1.0 - hud_at(q));
+                }
+            }
+            occ /= 16.0 * 0.85;
+            ao = max(1.0 - pc.strength * clamp(occ * 2.2, 0.0, 1.0), 0.0);
+
+            // cast shadows: a ray toward the light; where the scene is in front of the ray (by
+            // less than an object's thickness) this point is in shadow. Shadows fall on the floor
+            // away from the light, as long as the caster is tall, with the caster's own shape,
+            // and under ledges and things on walls the same way.
+            // the light: a visible sun or lamp; otherwise where the game's shading says it is
+            vec3 L = normalize(vec3(-0.55, 0.75, 0.25));
+            if (pc.ldir.w > 0.15) L = normalize(pc.ldir.xyz);
+            vec3 srd = vec3((pc.sunx * 2.0 - 1.0) * tx, (1.0 - pc.suny * 2.0) * ty, 1.0);
+            if (pc.suns > 0.1) {
+                float sinv = pc.sund * pc.mad + pc.med;
+                if (pc.sund < -0.4 || sinv <= 1e-5) L = normalize(srd);  // the sun / sky: directional
+                else L = normalize(srd / sinv - P);  // a lamp in the scene: direction per pixel
+            }
+            // a surface facing away from the light is already dark in the game's own shading
+            float facing = smoothstep(0.05, 0.25, dot(N, L));
+            float sh = 0.0;
+            for (int i = 1; i <= (facing > 0.0 ? 20 : 0); i++) {
+                float tt = z0 * (0.01 + 0.008 * pow(float(i) - 0.5 + jit, 1.5));
+                vec3 Q = P + N * (0.004 * z0) + L * tt;  // off the surface: no self-shadowing
+                if (Q.z <= 1e-4) break;
+                vec2 qu = vec2(Q.x / Q.z / tx * 0.5 + 0.5, 0.5 - Q.y / Q.z / ty * 0.5);
+                if (any(lessThan(qu, vec2(0.0))) || any(greaterThan(qu, vec2(1.0)))) break;
+                float invs = texel(ivec2(qu * tsz)) * pc.mad + pc.med;
+                if (invs <= 1e-6) continue;  // sky
+                float gap = Q.z - 1.0 / invs;
+                if (gap > Q.z * 0.006 && gap < Q.z * 0.12)
+                    sh = max(sh, (1.0 - smoothstep(0.3, 1.0, tt / z0 * 4.0)) * (1.0 - hud_at(qu)));
+            }
+            ao *= 1.0 - pc.strength * 0.6 * sh * facing;
+        }
+    }
+    // ---- the NPU's estimate (relative depth only, no 3D): contact shadows, relative to the
+    // surface's own slope
+    if (pc.strength > 0.0 && pc.game == 0) {
+        vec2 ts = 1.0 / tsz;
+        float dxp = dep(tuv + vec2(ts.x, 0.0)) - d0, dxm = d0 - dep(tuv - vec2(ts.x, 0.0));
+        float dyp = dep(tuv + vec2(0.0, ts.y)) - d0, dym = d0 - dep(tuv - vec2(0.0, ts.y));
+        vec2 grad = vec2(abs(dxp) < abs(dxm) ? dxp : dxm, abs(dyp) < abs(dym) ? dyp : dym);  // per depth texel
         float r = pc.radius * clamp(0.65 + 0.2 * d0, 0.4, 1.6);  // nearer = larger on screen
         vec2 rr = vec2(r, r * asp);
         float occ = 0.0;
@@ -182,15 +295,18 @@ void main() {
             vec2 dir = vec2(cos(a), sin(a));
             for (int j = 1; j <= 3; j++) {
                 float f = float(j) / 3.0;
-                vec2 q = tuv + dir * rr * f;
-                float diff = dep(q) - d0;
-                // nearer neighbour occludes; huge jumps are silhouettes (no contact): fade out
-                float o = smoothstep(0.04, 0.45, diff) * (1.0 - smoothstep(1.0, 2.0, diff));
-                occ += o * (1.3 - f * 0.9) * (1.0 - hud_at(q));
+                vec2 o = dir * rr * f;
+                vec2 q = tuv + o;
+                float plane = d0 + dot(grad, o * tsz);
+                float diff = dep(q) - plane;
+                // out of the plane toward the camera occludes; huge jumps are a foreground
+                // silhouette far in front (no contact): fade out
+                float w = smoothstep(0.03, 0.3, diff) * (1.0 - smoothstep(1.0, 2.0, diff));
+                occ += w * (1.3 - f * 0.9) * (1.0 - hud_at(q));
             }
         }
         occ /= 8.0 * 1.9;
-        ao = max(1.0 - pc.strength * clamp(occ * 1.6, 0.0, 1.0), 0.0);
+        ao = max(1.0 - pc.strength * clamp(occ * 2.0, 0.0, 1.0), 0.0);
     }
 
     vec3 add = vec3(0.0);
@@ -204,10 +320,10 @@ void main() {
             vec2 o = vec2(cos(a), sin(a) * asp) * sqrt(fr) * 0.045;
             vec3 c = col(tuv + o);
             float w = exp(-3.0 * fr);
-            b += max(c - vec3(0.55), 0.0) * w * (1.0 - hud_at(tuv + o));
+            b += max(c - vec3(0.75), 0.0) * w * (1.0 - hud_at(tuv + o));  // highlights only, not bright surfaces
             wsum += w;
         }
-        add += pc.bloom * 1.6 * b / wsum;
+        add += pc.bloom * 2.5 * b / wsum;
     }
     // ---- god rays: light scattered along the line toward a bright distant source; foreground
     // geometry (near depth) between the pixel and the source blocks it -> shafts.
@@ -336,6 +452,15 @@ void main() {
         if (pr.x > 0.01) R.y = rw > 0.01 ? mix(R.y, pr.y, still) : pr.y;
         R.x = mix(R.x, pr.x, still);
         R.w = mix(R.w, pr.w, still);
+    }
+    if (pc.debug == 2) L = vec4(vec3(clamp(0.35 + 0.12 * d0, 0.0, 1.0)), 0.0);
+    else if (pc.debug == 3) L = vec4(vec3(ui), 0.0);
+    else if (pc.debug == 4) L = vec4(0.0, 0.0, 0.0, ao);
+    else if (pc.debug == 5) L = vec4(vec3(rw), 0.0);
+    if (pc.debug >= 2) {
+        imageStore(Ao, g, L);
+        imageStore(Rf, g, vec4(0.0));
+        return;
     }
     imageStore(Ao, g, mix(L, vec4(0.0, 0.0, 0.0, 1.0), ui));
     imageStore(Rf, g, vec4(R.x * (1.0 - ui), R.yzw));

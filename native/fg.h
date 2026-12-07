@@ -162,6 +162,25 @@ struct DeviceData {
 };
 
 DeviceData *kfg_device_of_queue(VkQueue q, uint32_t *family);
+
+// ---- game depth capture (game_depth.cpp)
+extern std::atomic<uint32_t> g_kfg_sc_w, g_kfg_sc_h;  // the game's swapchain size
+bool gd_enabled();
+bool gd_is_depth(VkFormat f);
+void gd_set_device(DeviceData *dd);
+void gd_device_destroyed(DeviceData *dd);
+bool gd_adjust_image(VkImageCreateInfo *ci);
+void gd_image_created(VkImage img, const VkImageCreateInfo *ci);
+void gd_image_destroyed(VkImage img);
+void gd_view_created(VkImageView v, const VkImageViewCreateInfo *ci);
+void gd_view_destroyed(VkImageView v);
+void gd_framebuffer_created(VkFramebuffer fb, const VkFramebufferCreateInfo *ci);
+void gd_framebuffer_destroyed(VkFramebuffer fb);
+void gd_renderpass_created(VkRenderPass rp, int datt, VkImageLayout fin);
+void gd_begin_pass(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb);
+void gd_begin_rendering(VkCommandBuffer cb, VkImageView depth_view, VkImageLayout lay);
+void gd_end_pass(VkCommandBuffer cb);
+bool gd_latest(VkImageView *view, uint32_t *w, uint32_t *h, uint64_t *seq);
 ANativeWindow *kfg_window_of_surface(VkSurfaceKHR s);
 
 // ------------------------------------------------------------------ swapchain FG

@@ -70,8 +70,9 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "elastic")) c->elastic = parse_bool(v);
     else if (!strcmp(k, "light")) c->light = parse_bool(v);
     else if (!strcmp(k, "interp")) c->interp = parse_bool(v);
+    else if (!strcmp(k, "light_game_depth")) c->light_game_depth = parse_bool(v);
     else if (!strcmp(k, "light_ao")) c->light_ao = std::clamp(atoi(v), 0, 200);
-    else if (!strcmp(k, "light_debug")) c->light_debug = parse_bool(v);
+    else if (!strcmp(k, "light_debug")) c->light_debug = atoi(v) > 1 ? atoi(v) : parse_bool(v);  // 2 depth, 3 HUD mask, 4 shadows only, 5 reflections only
     else if (!strcmp(k, "light_bloom")) c->light_bloom = std::clamp(atoi(v), 0, 200);
     else if (!strcmp(k, "light_rays")) c->light_rays = std::clamp(atoi(v), 0, 200);
     else if (!strcmp(k, "light_refl")) c->light_refl = std::clamp(atoi(v), 0, 200);
