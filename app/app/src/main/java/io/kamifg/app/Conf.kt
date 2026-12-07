@@ -39,6 +39,11 @@ data class Conf(
     val hdrContrast: Int = 100,
     val hdrSat: Int = 100,
     val refreshHz: Int = -1,
+    val interp: Boolean = true,
+    val lightAoS: Int = 60,         // strengths, % (0..200)
+    val lightReflS: Int = 55,
+    val lightBloomS: Int = 35,
+    val lightRaysS: Int = 100,      // frame interpolation (off: HDR / lighting only)
     val light: Boolean = false,      // experimental lighting from NPU depth (master switch)
     val lightAo: Boolean = true,     // contact shadows (ambient occlusion)
     val lightRefl: Boolean = true,   // reflections on smooth ground
@@ -85,6 +90,11 @@ data class Conf(
         append("hdr_gamma=").append(if (hdrGamma <= 0) "srgb" else hdrGamma.toString()).append('\n')
         append("hdr_contrast=").append(hdrContrast).append('\n')
         append("hdr_sat=").append(hdrSat).append('\n')
+        append("interp=").append(b(interp)).append('\n')
+        append("light_ao=").append(lightAoS).append('\n')
+        append("light_refl=").append(lightReflS).append('\n')
+        append("light_bloom=").append(lightBloomS).append('\n')
+        append("light_rays=").append(lightRaysS).append('\n')
         append("light=").append(b(light)).append('\n')
         append("light_ao_on=").append(b(lightAo)).append('\n')
         append("light_refl_on=").append(b(lightRefl)).append('\n')
@@ -138,6 +148,11 @@ data class Conf(
                     "extra_images" -> c.copy(extraImages = (n ?: c.extraImages).coerceIn(2, 4))
                     "stats" -> c.copy(stats = bool)
                     "debug_log" -> c.copy(debugLog = bool)
+                    "interp" -> c.copy(interp = bool)
+                    "light_ao" -> c.copy(lightAoS = (n ?: c.lightAoS).coerceIn(0, 200))
+                    "light_refl" -> c.copy(lightReflS = (n ?: c.lightReflS).coerceIn(0, 200))
+                    "light_bloom" -> c.copy(lightBloomS = (n ?: c.lightBloomS).coerceIn(0, 200))
+                    "light_rays" -> c.copy(lightRaysS = (n ?: c.lightRaysS).coerceIn(0, 200))
                     "light" -> c.copy(light = bool)
                     "light_ao_on" -> c.copy(lightAo = bool)
                     "light_refl_on" -> c.copy(lightRefl = bool)

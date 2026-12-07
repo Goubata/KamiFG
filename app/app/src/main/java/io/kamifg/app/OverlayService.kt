@@ -154,7 +154,8 @@ class OverlayService : Service() {
     private fun pushLive(pkg: String, c: Conf) {
         val v = "${if (c.hdr) 1 else 0} ${c.hdrPeak} ${c.hdrWhite} ${c.hdrBoost} ${c.hdrGamma} ${c.hdrContrast} ${c.hdrSat}"
         synchronized(liveLock) {
-            val l = listOf(c.light, c.lightAo, c.lightRefl, c.lightBloom, c.lightRays).joinToString(" ") { if (it) "1" else "0" }
+            val l = listOf(c.light, c.lightAo, c.lightRefl, c.lightBloom, c.lightRays).joinToString(" ") { if (it) "1" else "0" } +
+                " ${c.lightAoS} ${c.lightReflS} ${c.lightBloomS} ${c.lightRaysS}"
             livePending = "setprop debug.kamifg.hdr_pkg $pkg; setprop debug.kamifg.hdr '$v'; setprop debug.kamifg.light '$pkg $l'"
             liveLock.notifyAll()
         }
@@ -241,6 +242,10 @@ class OverlayService : Service() {
             root.addView(t); root.addView(sb, android.widget.LinearLayout.LayoutParams(-1, -2))
             load(); sliders.add(::load)
         }
+        slider(tr("  影の強さ", "  Shadow strength"), 0, 200, 5, { it.lightAoS }, { c, v -> c.copy(lightAoS = v) }, { "$it %" })
+        slider(tr("  反射の強さ", "  Reflection strength"), 0, 200, 5, { it.lightReflS }, { c, v -> c.copy(lightReflS = v) }, { "$it %" })
+        slider(tr("  にじみの強さ", "  Glow strength"), 0, 200, 5, { it.lightBloomS }, { c, v -> c.copy(lightBloomS = v) }, { "$it %" })
+        slider(tr("  光の筋の強さ", "  Light shaft strength"), 0, 200, 5, { it.lightRaysS }, { c, v -> c.copy(lightRaysS = v) }, { "$it %" })
         val peakMax = saved.hdrPanel.coerceIn(400, 10000)
         slider(tr("白の明るさ", "SDR white"), 50, 2000, 10, { it.hdrWhite }, { c, v -> c.copy(hdrWhite = v, hdrPeak = maxOf(c.hdrPeak, v)) }, { "$it nits" })
         slider(tr("ピーク", "Peak"), 100, peakMax, 50, { it.hdrPeak }, { c, v -> c.copy(hdrPeak = maxOf(v, c.hdrWhite)) }, { "$it nits" })
@@ -267,7 +272,8 @@ class OverlayService : Service() {
                 val ok = Store.saveApp(pkg, latest.copy(hdr = toSave.hdr, hdrPeak = toSave.hdrPeak, hdrWhite = toSave.hdrWhite,
                     hdrBoost = toSave.hdrBoost, hdrGamma = toSave.hdrGamma, hdrContrast = toSave.hdrContrast, hdrSat = toSave.hdrSat,
                     light = toSave.light, lightAo = toSave.lightAo, lightRefl = toSave.lightRefl, lightBloom = toSave.lightBloom,
-                    lightRays = toSave.lightRays))
+                    lightRays = toSave.lightRays, lightAoS = toSave.lightAoS, lightReflS = toSave.lightReflS,
+                    lightBloomS = toSave.lightBloomS, lightRaysS = toSave.lightRaysS))
                 ui.post {
                     if (ok) { base = toSave; dirty = false }
                     status.text = if (ok) tr("保存しました (次回起動時も適用)", "saved (used on every launch)") else tr("保存に失敗", "save failed")

@@ -1830,12 +1830,16 @@ void light_live(FgSwapchain *s) {
     char val[PROP_VALUE_MAX] = {}, pkg[PROP_VALUE_MAX] = {};
     __system_property_read_callback(pi, [](void *c, const char *, const char *v, uint32_t) {
         strncpy((char *)c, v, PROP_VALUE_MAX - 1); }, val);
-    int on, ao, refl, bloom, rays;
-    if (sscanf(val, "%91s %d %d %d %d %d", pkg, &on, &ao, &refl, &bloom, &rays) != 6) return;
+    int on, ao, refl, bloom, rays, sa = -1, sr = -1, sb = -1, sg = -1;
+    if (sscanf(val, "%91s %d %d %d %d %d %d %d %d %d", pkg, &on, &ao, &refl, &bloom, &rays, &sa, &sr, &sb, &sg) < 6) return;
     if (strcmp(pkg, s->cfg.package) != 0) return;
     FgConfig &c = s->cfg;
     c.light = on != 0; c.light_ao_on = ao != 0; c.light_refl_on = refl != 0; c.light_bloom_on = bloom != 0;
     c.light_rays_on = rays != 0;
+    if (sa >= 0) c.light_ao = std::clamp(sa, 0, 200);  // strengths (%), live from the HUD panel
+    if (sr >= 0) c.light_refl = std::clamp(sr, 0, 200);
+    if (sb >= 0) c.light_bloom = std::clamp(sb, 0, 200);
+    if (sg >= 0) c.light_rays = std::clamp(sg, 0, 200);
     LOGI("fg: lighting live %s (ao %d refl %d bloom %d rays %d)", c.light ? "on" : "off", ao, refl, bloom, rays);
 }
 
@@ -2036,6 +2040,7 @@ void pacer_main(FgSwapchain *s) {
         else if (cfg.passthrough_above) want = s->fg_mode ? src < out * 0.97 : src < out * 0.9;
         else want = src < out * 0.995;
         if (cfg.mode == FG_MODE_MULTIPLIER && s->D && now - s->last_t_app <= 250000000LL) want = s->result.load() >= 0;
+        if (!cfg.interp) want = false;  // interpolation off: HDR / lighting still apply to every real frame
         // HDR is independent of generation: switched on once and kept for the swapchain's
         // life; while nothing is generated every real frame passes the conversion alone
         if (cfg.hdr && (s->hdr_on == -1 || s->hdr_on == 0) && s->result.load() >= 0) hdr_set(s, true);

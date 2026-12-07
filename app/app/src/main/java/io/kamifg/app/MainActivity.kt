@@ -333,6 +333,11 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
     val maxHz = rates.maxOrNull() ?: 120
     var advanced by remember { mutableStateOf(false) }
 
+    Section(tr("フレーム補間", "Frame interpolation"))
+    SwitchRow(tr("フレーム補間 (オフ: HDR・光の効果だけ使う)", "Frame interpolation (off: HDR / lighting only)"), c.interp) {
+        onChange(c.copy(interp = it))
+    }
+
     Section(tr("プリセット", "Presets"))
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         PRESETS.forEach { p -> AssistChip({ onChange(p.apply(c, maxHz)) }, label = { Text(tr(p.ja, p.en)) }) }
@@ -452,10 +457,19 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
            "The NPU estimates depth from the picture and adds shadows, reflections, glow and light shafts. Applied to every displayed frame, also while no frames are generated."))
     SwitchRow(tr("光の効果", "Lighting effects"), c.light) { onChange(c.copy(light = it)) }
     if (c.light) {
+        @Composable fun strength(on: Boolean, v: Int, set: (Int) -> Conf) {
+            if (!on) return
+            Text(tr("  強さ: $v%", "  Strength: $v%"), style = MaterialTheme.typography.bodySmall)
+            Slider(v.toFloat(), { onChange(set((it / 5).toInt() * 5)) }, valueRange = 0f..200f)
+        }
         SwitchRow(tr("影 (接地・隙間)", "Contact shadows"), c.lightAo) { onChange(c.copy(lightAo = it)) }
+        strength(c.lightAo, c.lightAoS) { c.copy(lightAoS = it) }
         SwitchRow(tr("反射 (床・水面)", "Reflections (floors, water)"), c.lightRefl) { onChange(c.copy(lightRefl = it)) }
+        strength(c.lightRefl, c.lightReflS) { c.copy(lightReflS = it) }
         SwitchRow(tr("光のにじみ (ブルーム)", "Glow (bloom)"), c.lightBloom) { onChange(c.copy(lightBloom = it)) }
+        strength(c.lightBloom, c.lightBloomS) { c.copy(lightBloomS = it) }
         SwitchRow(tr("光の筋 (ゴッドレイ)", "Light shafts (god rays)"), c.lightRays) { onChange(c.copy(lightRays = it)) }
+        strength(c.lightRays, c.lightRaysS) { c.copy(lightRaysS = it) }
     }
     SwitchRow(tr("ちらつき抑制 (動きの選択を固定)", "Anti-shimmer (fixed motion choice)"), c.stableSelect,
         tr("実フレーム 2 枚の間で生成する全フレームに同じ動きを使い、生成フレーム同士のちらつきを抑えます (1 枚ごとの正確さはわずかに下がります)",
