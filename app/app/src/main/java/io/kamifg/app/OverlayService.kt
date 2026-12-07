@@ -155,7 +155,7 @@ class OverlayService : Service() {
         val v = "${if (c.hdr) 1 else 0} ${c.hdrPeak} ${c.hdrWhite} ${c.hdrBoost} ${c.hdrGamma} ${c.hdrContrast} ${c.hdrSat}"
         synchronized(liveLock) {
             val l = listOf(c.light, c.lightAo, c.lightRefl, c.lightBloom, c.lightRays).joinToString(" ") { if (it) "1" else "0" } +
-                " ${c.lightAoS} ${c.lightReflS} ${c.lightBloomS} ${c.lightRaysS}"
+                " ${c.lightAoS} ${c.lightReflS} ${c.lightBloomS} ${c.lightRaysS} ${c.lightBounceS}"
             livePending = "setprop debug.kamifg.hdr_pkg $pkg; setprop debug.kamifg.hdr '$v'; setprop debug.kamifg.light '$pkg $l'"
             liveLock.notifyAll()
         }
@@ -180,7 +180,11 @@ class OverlayService : Service() {
         }
     }
 
+    private var pendingSave: (() -> Unit)? = null
+
     private fun closePanel() {
+        pendingSave?.invoke()  // keep the values that were set
+        pendingSave = null
         panel?.let { getSystemService(WindowManager::class.java).removeView(it) }
         panel = null
     }
@@ -200,11 +204,39 @@ class OverlayService : Service() {
         root.addView(label(tr("HDR・光の効果 (リアルタイム)", "HDR & lighting (live)"), 15f).apply { typeface = Typeface.DEFAULT_BOLD })
         val status = label("", 11f, 0xFF9AA4AE.toInt())
         root.addView(status)
+        // every change is kept: saved shortly after the last one, and at once when the panel closes,
+        // so the panel shows the values that were set the next time it opens (and the game keeps them)
+        var base = saved
+        fun persist(toSave: Conf, done: ((Boolean) -> Unit)? = null) {
+            thread {
+                // merge into the file as it is now (other settings may have changed meanwhile)
+                val g = Store.global()
+                val latest = Store.apps(g)[pkg] ?: base
+                val ok = Store.saveApp(pkg, latest.copy(hdr = toSave.hdr, hdrPeak = toSave.hdrPeak, hdrWhite = toSave.hdrWhite,
+                    hdrBoost = toSave.hdrBoost, hdrGamma = toSave.hdrGamma, hdrContrast = toSave.hdrContrast, hdrSat = toSave.hdrSat,
+                    light = toSave.light, lightAo = toSave.lightAo, lightRefl = toSave.lightRefl, lightBloom = toSave.lightBloom,
+                    lightRays = toSave.lightRays, lightAoS = toSave.lightAoS, lightReflS = toSave.lightReflS,
+                    lightBloomS = toSave.lightBloomS, lightRaysS = toSave.lightRaysS, lightBounceS = toSave.lightBounceS))
+                ui.post {
+                    if (ok && cur == toSave) { base = toSave; dirty = false }
+                    done?.invoke(ok)
+                }
+            }
+        }
+        val autoSave = Runnable {
+            val toSave = cur
+            persist(toSave) { ok ->
+                status.text = if (ok) tr("保存しました", "saved") else tr("保存に失敗", "save failed")
+            }
+        }
+        pendingSave = { ui.removeCallbacks(autoSave); if (dirty) autoSave.run() }
         fun changed(n: Conf) {
             cur = n
             dirty = true
-            status.text = tr("未保存の変更あり", "unsaved changes")
+            status.text = tr("変更中…", "changing…")
             pushLive(pkg, cur)
+            ui.removeCallbacks(autoSave)
+            ui.postDelayed(autoSave, 700)
         }
         val onSw = android.widget.Switch(this).apply {
             text = tr("HDR 出力", "HDR output"); setTextColor(Color.WHITE); isChecked = cur.hdr
@@ -243,6 +275,7 @@ class OverlayService : Service() {
             load(); sliders.add(::load)
         }
         slider(tr("  影の強さ", "  Shadow strength"), 0, 200, 5, { it.lightAoS }, { c, v -> c.copy(lightAoS = v) }, { "$it %" })
+        slider(tr("  照り返しの強さ", "  Light bounce strength"), 0, 200, 5, { it.lightBounceS }, { c, v -> c.copy(lightBounceS = v) }, { "$it %" })
         slider(tr("  反射の強さ", "  Reflection strength"), 0, 200, 5, { it.lightReflS }, { c, v -> c.copy(lightReflS = v) }, { "$it %" })
         slider(tr("  にじみの強さ", "  Glow strength"), 0, 200, 5, { it.lightBloomS }, { c, v -> c.copy(lightBloomS = v) }, { "$it %" })
         slider(tr("  光の筋の強さ", "  Light shaft strength"), 0, 200, 5, { it.lightRaysS }, { c, v -> c.copy(lightRaysS = v) }, { "$it %" })
@@ -255,39 +288,20 @@ class OverlayService : Service() {
             { c, v -> c.copy(hdrGamma = if (v < 150) 0 else v) }, { if (it < 150) "sRGB" else "%.2f".format(it / 100.0) })
         slider(tr("コントラスト", "Contrast"), 50, 150, 5, { it.hdrContrast }, { c, v -> c.copy(hdrContrast = v) }, { "$it %" })
         slider(tr("彩度", "Saturation"), 50, 150, 5, { it.hdrSat }, { c, v -> c.copy(hdrSat = v) }, { "$it %" })
-        var base = saved
+        val opened = saved  // what the panel showed when it opened ("Revert")
         val row = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
         fun button(t: String, act: () -> Unit) = android.widget.Button(this).apply {
             text = t; isAllCaps = false; textSize = 12f; minWidth = 0; minimumWidth = 0
             setPadding((4 * dp).toInt(), paddingTop, (4 * dp).toInt(), paddingBottom)
             setOnClickListener { act() }
         }.also { row.addView(it, android.widget.LinearLayout.LayoutParams(0, -2, 1f)) }
-        button(tr("保存", "Save")) {
-            val toSave = cur
-            status.text = tr("保存中…", "saving…")
-            thread {
-                // merge into the file as it is now (other settings may have changed meanwhile)
-                val g = Store.global()
-                val latest = Store.apps(g)[pkg] ?: base
-                val ok = Store.saveApp(pkg, latest.copy(hdr = toSave.hdr, hdrPeak = toSave.hdrPeak, hdrWhite = toSave.hdrWhite,
-                    hdrBoost = toSave.hdrBoost, hdrGamma = toSave.hdrGamma, hdrContrast = toSave.hdrContrast, hdrSat = toSave.hdrSat,
-                    light = toSave.light, lightAo = toSave.lightAo, lightRefl = toSave.lightRefl, lightBloom = toSave.lightBloom,
-                    lightRays = toSave.lightRays, lightAoS = toSave.lightAoS, lightReflS = toSave.lightReflS,
-                    lightBloomS = toSave.lightBloomS, lightRaysS = toSave.lightRaysS))
-                ui.post {
-                    if (ok) { base = toSave; dirty = false }
-                    status.text = if (ok) tr("保存しました (次回起動時も適用)", "saved (used on every launch)") else tr("保存に失敗", "save failed")
-                }
-            }
-        }
         button(tr("元に戻す", "Revert")) {
-            cur = base; dirty = false
-            onSw.isChecked = cur.hdr
-            lightSw.forEach { (w, g) -> w.isChecked = g(cur) }
+            // back to the values the panel opened with (and those are saved again)
+            onSw.isChecked = opened.hdr
+            lightSw.forEach { (w, g) -> w.isChecked = g(opened) }
+            changed(opened)
             sliders.forEach { it() }
-            dirty = false
-            status.text = tr("保存した値に戻しました", "reverted to saved")
-            pushLive(pkg, cur)
+            status.text = tr("開いた時の値に戻しました", "back to the values on opening")
         }
         button(tr("初期値", "Defaults")) {
             // same defaults as the app's "Reset HDR settings" (HDR on/off is kept)
@@ -295,12 +309,13 @@ class OverlayService : Service() {
                 hdrGamma = 220, hdrContrast = 100, hdrSat = 100)
             sliders.forEach { it() }
             dirty = true
-            status.text = tr("初期値に戻しました (保存で確定)", "defaults applied (Save to keep)")
+            ui.removeCallbacks(autoSave)
+            ui.postDelayed(autoSave, 700)
+            status.text = tr("初期値に戻しました", "defaults applied")
             pushLive(pkg, cur)
         }
         button(tr("閉じる", "Close")) {
-            if (dirty) pushLive(pkg, base)  // unsaved changes are discarded
-            closePanel()
+            closePanel()  // saves what was set
         }
         root.addView(row)
         val scroll = android.widget.ScrollView(this).apply { addView(root) }

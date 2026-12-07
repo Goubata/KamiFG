@@ -43,7 +43,8 @@ data class Conf(
     val lightAoS: Int = 60,         // strengths, % (0..200)
     val lightReflS: Int = 55,
     val lightBloomS: Int = 35,
-    val lightRaysS: Int = 100,      // frame interpolation (off: HDR / lighting only)
+    val lightRaysS: Int = 100,
+    val lightBounceS: Int = 70,     // light where it lands and bounced off walls / floors (with shadows)      // frame interpolation (off: HDR / lighting only)
     val light: Boolean = false,      // experimental lighting from NPU depth (master switch)
     val lightAo: Boolean = true,     // contact shadows (ambient occlusion)
     val lightRefl: Boolean = true,   // reflections on smooth ground
@@ -95,6 +96,7 @@ data class Conf(
         append("light_refl=").append(lightReflS).append('\n')
         append("light_bloom=").append(lightBloomS).append('\n')
         append("light_rays=").append(lightRaysS).append('\n')
+        append("light_bounce=").append(lightBounceS).append('\n')
         append("light=").append(b(light)).append('\n')
         append("light_ao_on=").append(b(lightAo)).append('\n')
         append("light_refl_on=").append(b(lightRefl)).append('\n')
@@ -153,6 +155,7 @@ data class Conf(
                     "light_refl" -> c.copy(lightReflS = (n ?: c.lightReflS).coerceIn(0, 200))
                     "light_bloom" -> c.copy(lightBloomS = (n ?: c.lightBloomS).coerceIn(0, 200))
                     "light_rays" -> c.copy(lightRaysS = (n ?: c.lightRaysS).coerceIn(0, 200))
+                    "light_bounce" -> c.copy(lightBounceS = (n ?: c.lightBounceS).coerceIn(0, 200))
                     "light" -> c.copy(light = bool)
                     "light_ao_on" -> c.copy(lightAo = bool)
                     "light_refl_on" -> c.copy(lightRefl = bool)

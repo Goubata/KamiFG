@@ -27,6 +27,8 @@ layout(binding = 11) uniform mediump sampler2D ShA;  // fine 3D shading from the
 layout(binding = 12) uniform mediump sampler2D ShB;
 layout(binding = 13) uniform sampler2D RhA;  // reflections traced in 3D: hit uv, weight, roughness
 layout(binding = 14) uniform sampler2D RhB;
+layout(binding = 15) uniform sampler2D GiA;  // bounced light: rgb, a = direction it comes from (angle / pi)
+layout(binding = 16) uniform sampler2D GiB;
 
 layout(push_constant) uniform P {
     vec2 inv_size;
@@ -328,22 +330,26 @@ vec3 refl_col(mediump sampler2D Col, vec2 pos) {
     return mix(lin, max(lin - vec3(0.35), 0.0) * 2.5, rough);  // rough: highlights only
 }
 
-vec3 refl_hit(mediump sampler2D Col, vec2 pos, vec4 rh) {
-    vec2 guv = pos * pc.inv_size;
-    vec2 ix = vec2(pc.inv_size.x, 0.0), iy = vec2(0.0, pc.inv_size.y);
-    // relief of the floor texture here (its brightness gradient) bends the mirrored ray
-    float gx = lum3(texture(Col, guv + 2.0 * ix).rgb) - lum3(texture(Col, guv - 2.0 * ix).rgb);
-    float gy = lum3(texture(Col, guv + 2.0 * iy).rgb) - lum3(texture(Col, guv - 2.0 * iy).rgb);
+// the texture's relief here: its brightness gradient (brightness read as height)
+vec2 relief_grad(mediump sampler2D Col, vec2 guv) {
+    vec2 ix = vec2(2.0 * pc.inv_size.x, 0.0), iy = vec2(0.0, 2.0 * pc.inv_size.y);
+    return vec2(lum3(texture(Col, guv + ix).rgb) - lum3(texture(Col, guv - ix).rgb),
+                lum3(texture(Col, guv + iy).rgb) - lum3(texture(Col, guv - iy).rgb));
+}
+
+vec3 refl_hit(mediump sampler2D Col, vec4 rh, vec2 hg) {
     float rough = rh.w;
-    vec2 m = rh.xy + (ix * gx + iy * gy) * mix(10.0, 26.0, rough);
-    vec3 c = vec3(0.0);
-    float spread = 1.0 + rough * 24.0;  // px
-    for (int i = 0; i < 5; i++) {
-        float a = float(i) * 2.39996;
-        vec2 o = vec2(cos(a), sin(a)) * (i == 0 ? 0.0 : spread) * pc.inv_size;
-        c += texture(Col, m + o).rgb;
+    // the relief bends the mirrored ray
+    vec2 m = rh.xy + hg * pc.inv_size * mix(5.0, 13.0, rough);
+    vec3 c = texture(Col, m).rgb;
+    if (rough > 0.05) {  // rough: blurred (smooth mirrors need one tap)
+        float spread = rough * 24.0;  // px
+        for (int i = 1; i < 4; i++) {
+            float a = float(i) * 2.0944;
+            c += texture(Col, m + vec2(cos(a), sin(a)) * spread * pc.inv_size).rgb;
+        }
+        c *= 0.25;
     }
-    c *= 0.2;
     vec3 lin = (pc.flags & 256) != 0 ? c : srgb_to_linear(c);
     return mix(lin, max(lin - vec3(0.35), 0.0) * 2.5, rough);  // rough: highlights only
 }
@@ -365,7 +371,7 @@ void apply_ao() {
     // the nearer frame's lighting only: blending two frames' shadows would draw them twice
     vec2 q = useA ? p + g_fa : p + g_fb;
     vec4 l = useA ? lit_up(AoA, RfA, A, q) : lit_up(AoB, RfB, B, q);  // a: multiplier, rgb: added light
-    l.a *= useA ? shade_at(ShA, q * pc.inv_size) : shade_at(ShB, q * pc.inv_size);  // shadows at near full resolution
+
     vec3 add = l.rgb;
     if (g_rf.x > 0.003 && g_rf.z < 1.5) add += g_rf.x * (useA ? refl_col(A, q) : refl_col(B, q));
     // traced in 3D (game depth): the colour at the hit, bent by the floor's relief, blurred by its
@@ -373,12 +379,37 @@ void apply_ao() {
     // nearest: hit positions must not be blended across reflection outlines
     vec4 rh = useA ? texelFetch(RhA, ivec2(q * pc.inv_size * vec2(textureSize(RhA, 0))), 0)
                    : texelFetch(RhB, ivec2(q * pc.inv_size * vec2(textureSize(RhB, 0))), 0);
+    vec4 gi = useA ? texture(GiA, q * pc.inv_size) : texture(GiB, q * pc.inv_size);
+    vec4 shd = useA ? texture(ShA, q * pc.inv_size) : texture(ShB, q * pc.inv_size);
+    bool need = rh.z > 0.003 || max(gi.r, max(gi.g, gi.b)) > 1e-4 || shd.g > 0.01;
+    vec2 hg = need ? (useA ? relief_grad(A, q * pc.inv_size) : relief_grad(B, q * pc.inv_size)) : vec2(0.0);
     if (rh.z > 0.003) {
-        vec3 rc = useA ? refl_hit(A, q, rh) : refl_hit(B, q, rh);
+        vec3 rc = useA ? refl_hit(A, rh, hg) : refl_hit(B, rh, hg);
         float keep = 1.0 - rh.z * (1.0 - rh.w);
         l.a *= keep;
         add += rh.z * rc;
         g_rf.x = max(g_rf.x, rh.z);
+    }
+    // bounced light: the surface's own colour lit by what nearby walls and floors send. The
+    // texture's relief (its brightness as height) faces that light or turns away from it.
+    {   // shadows at near full resolution; two bilinear taps a texel apart smooth the ray-march
+        // pattern on their edges (a soft penumbra) at little cost
+        vec2 t = 0.75 / vec2(textureSize(ShA, 0));
+        vec2 u = q * pc.inv_size;
+        float s2 = useA ? texture(ShA, u + vec2(t.x, -t.y)).r + texture(ShA, u - vec2(t.x, -t.y)).r
+                        : texture(ShB, u + vec2(t.x, -t.y)).r + texture(ShB, u - vec2(t.x, -t.y)).r;
+        l.a *= 0.25 * (s2 + 2.0 * shd.r);
+    }
+    if (max(gi.r, max(gi.g, gi.b)) > 1e-4 || shd.g > 0.01) {
+        vec3 alb = (pc.flags & 256) != 0 ? clamp(outColor.rgb, 0.0, 1.0) : srgb_to_linear(clamp(outColor.rgb, 0.0, 1.0));
+        // bounced colour, the relief lit from the side it comes from
+        float an = gi.a * 3.14159;
+        float relief = clamp(1.0 - 4.0 * dot(hg, vec2(cos(an), sin(an))), 0.3, 1.7);
+        add += alb * gi.rgb * relief * l.a;
+        // direct light: where the light lands it is brighter; the relief facing it more so
+        vec2 ld = shd.ba * 2.0 - 1.0;
+        float rel2 = clamp(1.0 - 5.0 * dot(hg, ld), 0.2, 1.8);
+        add += alb * vec3(1.0, 0.96, 0.9) * 0.7 * shd.g * rel2;  // g carries the strength already
     }
     if ((pc.flags & 8192) != 0) {  // debug: the lighting alone on grey
         outColor.rgb = linear_to_srgb(vec3(0.18) * l.a + l.rgb + vec3(0.0, g_rf.x, 0.0));

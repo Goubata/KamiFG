@@ -464,6 +464,11 @@ fun ConfEditor(c: Conf, onChange: (Conf) -> Unit) {
         }
         SwitchRow(tr("影 (接地・隙間)", "Contact shadows"), c.lightAo) { onChange(c.copy(lightAo = it)) }
         strength(c.lightAo, c.lightAoS) { c.copy(lightAoS = it) }
+        if (c.lightAo) {
+            Text(tr("  照り返し (光の当たる所・壁や床の反射光): ${c.lightBounceS}%", "  Light bounce (lit spots, light off walls and floors): ${c.lightBounceS}%"),
+                style = MaterialTheme.typography.bodySmall)
+            Slider(c.lightBounceS.toFloat(), { onChange(c.copy(lightBounceS = (it / 5).toInt() * 5)) }, valueRange = 0f..200f)
+        }
         SwitchRow(tr("反射 (床・水面)", "Reflections (floors, water)"), c.lightRefl) { onChange(c.copy(lightRefl = it)) }
         strength(c.lightRefl, c.lightReflS) { c.copy(lightReflS = it) }
         SwitchRow(tr("光のにじみ (ブルーム)", "Glow (bloom)"), c.lightBloom) { onChange(c.copy(lightBloom = it)) }

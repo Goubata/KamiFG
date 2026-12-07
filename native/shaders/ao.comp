@@ -27,7 +27,9 @@ layout(binding = 11) uniform sampler2D GdHi;
 layout(binding = 12, rgba8) uniform writeonly image2D Sh;      // fine 3D shading: r = multiplier
 layout(binding = 13, rgba8) uniform readonly image2D PrevSh;
 layout(binding = 14, rgba16f) uniform readonly image2D RfIn;   // this frame's material (mode 1 output)
-layout(binding = 15, rgba16f) uniform writeonly image2D RfHi;  // traced reflection: hit uv (swapchain), weight, roughness  // the game's own depth, fine (raw inverse depth)
+layout(binding = 15, rgba16f) uniform writeonly image2D RfHi;
+layout(binding = 16, rgba16f) uniform writeonly image2D Gi;
+layout(binding = 17) uniform sampler2D ShIn;  // this frame's fine shading (g: direct light) for the bounce  // bounced light: rgb, a = direction angle / pi  // traced reflection: hit uv (swapchain), weight, roughness  // the game's own depth, fine (raw inverse depth)
 layout(binding = 10) uniform sampler2D DepT;               // the same, bilinear-filtered by the hardware  // [0,960): HUD at the sun-search grid (float bits); [960]: rain streak count
 layout(push_constant) uniform P {
     int aw, ah;      // output image size (game orientation)
@@ -49,6 +51,7 @@ layout(push_constant) uniform P {
     vec4 ldir;       // light direction from the game's shading (view space), w = confidence
     int hw, hh;      // fine game depth size
     int frame;
+    float bounce;
 } pc;
 
 float texel(ivec2 q) {
@@ -201,10 +204,64 @@ vec4 refl3d(vec2 tuv, vec2 suv) {
     return vec4(hs, w, rough);
 }
 
+// ---- light bounced off nearby surfaces (game depth): every lit wall or floor nearby sends some
+// of its light onto this surface -- its colour, weighted by how much the two surfaces face each
+// other and how close they are (a red wall tints the floor beside it red). The direction it comes
+// from (on screen) is kept so the warp can light the texture's relief from that side.
+vec4 bounce3d(vec2 tuv, float rot) {
+    const float ty = 0.577;
+    float tx = ty * float(pc.tw) / float(pc.th);
+    vec2 hsz = vec2(pc.hw, pc.hh);
+    vec2 cuv = (floor(tuv * hsz) + 0.5) / hsz;
+    float inv0 = hinv(ivec2(tuv * hsz));
+    if (inv0 <= 1e-5) return vec4(0.0);
+    float z0 = 1.0 / inv0;
+    vec3 P = vpos(cuv, z0, tx, ty);
+    vec2 e1 = vec2(2.0 / hsz.x, 0.0), e2 = vec2(0.0, 2.0 / hsz.y);
+    vec3 Ax = vpos(cuv + e1, zat(cuv + e1), tx, ty) - P, Bx = P - vpos(cuv - e1, zat(cuv - e1), tx, ty);
+    vec3 Ay = vpos(cuv + e2, zat(cuv + e2), tx, ty) - P, By = P - vpos(cuv - e2, zat(cuv - e2), tx, ty);
+    vec3 dx = abs(Ax.z) < abs(Bx.z) ? Ax : Bx, dy = abs(Ay.z) < abs(By.z) ? Ay : By;
+    vec3 N = normalize(cross(dy, dx));
+    if (dot(N, P) > 0.0) N = -N;
+    float R = 0.12 / max(pc.med, 1e-5);   // reach: a fraction of the scene's typical distance
+    float rs = R / z0 / (2.0 * ty);
+    float asp = hsz.x / hsz.y;
+    vec3 E = vec3(0.0);
+    vec2 dir = vec2(0.0);
+    for (int i = 0; i < 10; i++) {
+        float fr = (float(i) + 0.5) / 10.0;
+        float a = rot + float(i) * 2.39996;
+        vec2 o = vec2(cos(a) / asp, sin(a)) * rs * sqrt(fr);
+        vec2 q = tuv + o;
+        if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) continue;
+        vec2 qc = (floor(q * hsz) + 0.5) / hsz;
+        float zq = zat(qc);
+        vec3 Q = vpos(qc, zq, tx, ty);
+        vec3 v = Q - P;
+        float d = length(v);
+        if (d < 1e-5 || d > 1.5 * R) continue;
+        vec3 vn = v / d;
+        // sends what it receives directly from the light (shadowed or turned-away parts send nothing)
+        vec2 qs = pc.transpose != 0 ? q.yx : q;
+        float lit = textureLod(ShIn, qs, 0.0).g / max(clamp(0.5 * pc.bounce, 0.0, 1.0), 1e-3);
+        float ff = max(dot(N, vn), 0.0) * lit / (1.0 + 4.0 * (d * d) / (R * R));
+        vec3 c = col(q) * (1.0 - hud_at(q));
+        float l = lum(c);
+        E += c * ff;
+        dir += (o / max(length(o), 1e-6)) * l * ff;
+    }
+    E *= pc.bounce * 0.5;
+    if (pc.transpose != 0) dir = dir.yx;  // to the swapchain's orientation (the warp's)
+    float ang = length(dir) > 1e-5 ? atan(dir.y, dir.x) / 3.14159 : 0.0;
+    return vec4(E, ang);
+}
+
 // ---- the game's own depth: AO + cast shadows in real 3D, at the fine depth's resolution (its own
 // pass, mode 4, writing Sh). Returns the light multiplier.
+vec3 g_direct = vec3(0.0);  // shade3d side output: direct light amount, its screen direction (0..1)
 float shade3d(vec2 tuv, float rot, float jit) {
     float ao = 1.0;
+    g_direct = vec3(0.0, 0.5, 0.5);
     const float ty = 0.577;
     float tx = ty * float(pc.tw) / float(pc.th);
     vec2 tsz = vec2(pc.hw, pc.hh);
@@ -294,6 +351,15 @@ float shade3d(vec2 tuv, float rot, float jit) {
                 sh = max(sh, occl * (1.0 - smoothstep(0.25, 0.6, tt / S)) * (1.0 - hud_at(qu)));
             }
             ao *= 1.0 - min(pc.strength * 1.1, 0.85) * sh * facing;
+            // direct light: where the light really arrives (facing it, not in shadow) -- strongest
+            // where it hits head-on. Its direction on screen lets the warp light the relief.
+            float direct = clamp(dot(N, L), 0.0, 1.0) * (1.0 - sh) * smoothstep(0.0, 0.15, dot(N, L));
+            vec3 Ps = P + L * (0.05 * z0);
+            vec2 a0 = vec2(P.x / P.z / tx, -P.y / P.z / ty), a1 = vec2(Ps.x / Ps.z / tx, -Ps.y / Ps.z / ty);
+            vec2 sd = a1 - a0;
+            if (pc.transpose != 0) sd = sd.yx;
+            sd = length(sd) > 1e-6 ? normalize(sd) : vec2(0.0);
+            g_direct = vec3(direct * clamp(0.5 * pc.bounce, 0.0, 1.0), sd * 0.5 + 0.5);  // strength baked in
             g_sh = sh; g_facing = facing; g_N = N; g_L = L;
         }
     }
@@ -302,6 +368,16 @@ float shade3d(vec2 tuv, float rot, float jit) {
 
 void main() {
     ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.mode == 6) {  // bounced light (game depth), lighting-image resolution (low frequency)
+        if (g.x >= pc.aw || g.y >= pc.ah) return;
+        vec2 uv = (vec2(g) + 0.5) / vec2(pc.aw, pc.ah);
+        vec2 tuv = pc.transpose != 0 ? uv.yx : uv;
+        float rot = float((g.x & 3) * 4 + (g.y & 3)) * 0.3927 + float(pc.frame % 4) * 1.3;
+        vec4 b = (pc.bounce > 0.0 && pc.game != 0 && hud_at(tuv) < 0.5) ? bounce3d(tuv, rot) : vec4(0.0);
+        if (pc.debug >= 2 && pc.debug != 10) b = vec4(0.0);
+        imageStore(Gi, g, b);
+        return;
+    }
     if (pc.mode == 5) {  // fine 3D reflections (game depth), its own dispatch (register pressure)
         ivec2 ss = imageSize(Sh);
         if (g.x >= ss.x || g.y >= ss.y) return;
@@ -325,10 +401,12 @@ void main() {
         if (pc.prevok != 0) {  // steady where the picture did not change
             vec3 dc = abs(raw(tq, false) - raw(tq, true));
             float still = 0.8 * (1.0 - smoothstep(0.004, 0.02, max(dc.r, max(dc.g, dc.b))));
-            v = mix(v, imageLoad(PrevSh, g).r, still);
+            vec4 pv = imageLoad(PrevSh, g);
+            v = mix(v, pv.r, still);
+            g_direct.x = mix(g_direct.x, pv.g, still);
         }
         if (pc.debug >= 2 && pc.debug != 4) v = 1.0;
-        imageStore(Sh, g, vec4(v));
+        imageStore(Sh, g, vec4(v, g_direct));
         return;
     }
     if (pc.mode == 3) {  // depth tensor -> texture (dispatched over the tensor size)
@@ -389,13 +467,13 @@ void main() {
         for (int y = -3; y <= 3; y++)
             for (int x = -3; x <= 3; x++)
                 if (abs(x) + abs(y) <= 4)
-                    hm = max(hm, imageLoad(Hud, clamp(g + ivec2(x, y) * 2, ivec2(0), ivec2(pc.aw, pc.ah) - 1)).r);
+                    hm = max(hm, imageLoad(Hud, clamp(g + ivec2(x, y), ivec2(0), ivec2(pc.aw, pc.ah) - 1)).r);
         // enclosed by HUD on all four sides (a minimap's or a button's inside): HUD too
         if (hm < 0.5) {
             int found = 0;
             for (int k = 0; k < 4; k++) {
                 ivec2 d = ivec2(k == 0 ? 1 : k == 1 ? -1 : 0, k == 2 ? 1 : k == 3 ? -1 : 0);
-                for (int r = 3; r <= 128; r += 5) {
+                for (int r = 2; r <= 64; r += 3) {
                     ivec2 q = g + d * r;
                     if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(pc.aw, pc.ah)))) break;
                     if (imageLoad(Hud, q).r > 0.5) { found++; break; }

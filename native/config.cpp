@@ -75,6 +75,7 @@ void apply(FgConfig *c, const char *k, const char *v) {
     else if (!strcmp(k, "light_debug")) c->light_debug = atoi(v) > 1 ? atoi(v) : parse_bool(v);  // 2 depth, 3 HUD mask, 4 shadows only, 5 reflections only
     else if (!strcmp(k, "light_bloom")) c->light_bloom = std::clamp(atoi(v), 0, 200);
     else if (!strcmp(k, "light_rays")) c->light_rays = std::clamp(atoi(v), 0, 200);
+    else if (!strcmp(k, "light_bounce")) c->light_bounce = std::clamp(atoi(v), 0, 200);
     else if (!strcmp(k, "light_refl")) c->light_refl = std::clamp(atoi(v), 0, 200);
     else if (!strcmp(k, "light_ao_on")) c->light_ao_on = parse_bool(v);
     else if (!strcmp(k, "light_refl_on")) c->light_refl_on = parse_bool(v);
